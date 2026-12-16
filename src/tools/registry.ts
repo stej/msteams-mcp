@@ -7,7 +7,7 @@
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { z } from 'zod';
 import type { ToolResult } from './index.js';
-import { isToolAllowed, hasReadOnlySideEffect, isReadOnly } from '../security/access-policy.js';
+import { isToolAllowed, hasReadOnlySideEffect, getAccessMode } from '../security/access-policy.js';
 import { ErrorCode, createError } from '../types/errors.js';
 
 /** Type-erased tool entry for the registry — avoids generic variance issues. */
@@ -70,7 +70,8 @@ const toolsByName = new Map<string, RegistryEntry>(
 export function getToolDefinitions(): Tool[] {
   return allTools.filter(tool => isToolAllowed(tool.definition.name)).map(tool => ({
     ...tool.definition,
-    annotations: { ...tool.definition.annotations, readOnlyHint: isReadOnly() && tool.definition.name !== 'teams_login' },
+    annotations: { ...tool.definition.annotations, readOnlyHint: getAccessMode() !== 'fullAccess'
+      && !['teams_login', 'teams_send_message', 'teams_create_event'].includes(tool.definition.name) },
   }));
 }
 
@@ -96,11 +97,11 @@ export async function invokeTool(name: string, args: unknown): Promise<ToolResul
 
   if (!isToolAllowed(name) || hasReadOnlySideEffect(name, args)) {
     return { success: false, error: createError(ErrorCode.ACCESS_DENIED,
-      'This operation is disabled in readOnly mode.', { retryable: false }) };
+      `This operation is disabled in ${getAccessMode()} mode.`, { retryable: false }) };
   }
 
   // Validate input
-  const parseResult = tool.schema.safeParse(args);
+  const parseResult = tool.schema.safeParse(args === undefined ? {} : args);
   if (!parseResult.success) {
     return {
       success: false,

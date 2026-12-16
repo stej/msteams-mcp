@@ -25,14 +25,12 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { createServer } from './server.js';
 import { toolCategories } from './tools/registry.js';
 import { UsageError, parseToolArgs, resolveToolName, shortName } from './cli/resolve.js';
-import { printFailure, printResponse } from './cli/render.js';
+import { printFailure, printResponse, terminalText } from './cli/render.js';
 import { renderIndex, renderToolHelp } from './cli/help.js';
+import { callCliTool } from './cli/request.js';
 
 const require = createRequire(import.meta.url);
 const pkg = require('../package.json') as { version: string };
-
-/** Login can wait on SSO/MFA in a browser; everything else uses the default. */
-const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 
 async function connect(): Promise<{ client: Client; cleanup: () => Promise<void> }> {
   const server = await createServer();
@@ -59,7 +57,7 @@ function toolPayload(result: unknown): Record<string, unknown> | null {
   try {
     return JSON.parse(text) as Record<string, unknown>;
   } catch {
-    console.log(text);
+    console.log(terminalText(text));
     return null;
   }
 }
@@ -102,13 +100,14 @@ async function run(argv: string[]): Promise<number> {
       return 0;
     }
 
-    const timeout = name === 'teams_login' ? LOGIN_TIMEOUT_MS : undefined;
-    const result = await client.callTool({ name, arguments: args }, undefined, { timeout });
+    const result = await callCliTool(client, name, args);
     const payload = toolPayload(result);
     if (!payload) return result.isError ? 1 : 0;
 
     if (json) {
-      console.log(JSON.stringify(payload, null, 2));
+      // JSON already escapes C0. Preserve C1 and bidi data as unicode escapes.
+      console.log(JSON.stringify(payload, null, 2).replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
+        char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0')));
     } else if (payload.success === false) {
       printFailure(payload);
     } else {
@@ -122,12 +121,12 @@ async function run(argv: string[]): Promise<number> {
 }
 
 run(process.argv.slice(2))
-  .then(code => process.exit(code))
+  .then(code => { process.exitCode = code; })
   .catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
-    console.error(message);
+    console.error(terminalText(message));
     if (!(error instanceof UsageError) && error instanceof Error && process.env.LOG_LEVEL === 'debug') {
-      console.error(error.stack);
+      console.error(terminalText(error.stack ?? ''));
     }
-    process.exit(error instanceof UsageError ? 2 : 1);
+    process.exitCode = error instanceof UsageError ? 2 : 1;
   });

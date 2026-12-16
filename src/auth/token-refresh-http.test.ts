@@ -9,15 +9,17 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // We need to mock the session-store module
 // before importing the module under test.
-vi.mock('./session-store.js', () => ({
+vi.mock('./session-store.js', async importOriginal => ({
+  ...await importOriginal<typeof import('./session-store.js')>(),
   readSessionState: vi.fn(),
   writeSessionState: vi.fn(),
   clearTokenCache: vi.fn(),
-  getTeamsOrigin: vi.fn(),
 }));
 
 import { refreshTokensViaHttp } from './token-refresh-http.js';
-import { readSessionState, writeSessionState, clearTokenCache, getTeamsOrigin } from './session-store.js';
+import { createCalendarEvent } from '../api/calendar-api.js';
+import { requireSubstrateTokenAsync } from '../utils/auth-guards.js';
+import { readSessionState, writeSessionState, clearTokenCache } from './session-store.js';
 import type { SessionState } from './session-store.js';
 
 // ============================================================================
@@ -153,6 +155,19 @@ describe('refreshTokensViaHttp', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it.each(['homeAccountId', 'realm'])('refuses mixed MSAL %s values before exchange', async field => {
+    const state = makeMockSessionState();
+    const origin = state.origins[0];
+    const access = origin.localStorage[2];
+    access.value = JSON.stringify({ ...JSON.parse(access.value), [field]: 'other' });
+    vi.mocked(readSessionState).mockReturnValue(state);
+    const result = await refreshTokensViaHttp();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, error: { code: 'AUTH_INTERACTION_REQUIRED' } });
+    expect(writeSessionState).not.toHaveBeenCalled();
   });
 
   it('returns AUTH_REQUIRED when no session state exists', async () => {
@@ -179,7 +194,6 @@ describe('refreshTokensViaHttp', () => {
     });
 
     vi.mocked(readSessionState).mockReturnValue(state);
-    vi.mocked(getTeamsOrigin).mockReturnValue(state.origins[0]);
 
     const result = await refreshTokensViaHttp();
 
@@ -190,10 +204,68 @@ describe('refreshTokensViaHttp', () => {
     }
   });
 
+  it('rejects a conflicting tenant returned on refresh without saving over the original session', async () => {
+    vi.mocked(readSessionState).mockReturnValue(makeMockSessionState());
+    const jwt = 'eyJ.' + Buffer.from(JSON.stringify({ tid: 'another-tenant', aud: 'https://graph.microsoft.com' })).toString('base64url') + '.sig';
+    vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify({
+      ...makeTokenResponse('Files.ReadWrite.All'), access_token: jwt,
+    })));
+    expect(await refreshTokensViaHttp('graph')).toMatchObject({ ok: false, error: { code: 'AUTH_INTERACTION_REQUIRED' } });
+    expect(writeSessionState).not.toHaveBeenCalled();
+  });
+
+  it.each(['conflict', 'transient'])('guards calendar creation after a %s during renewal', async failure => {
+    const jwt = (tid: string) => 'eyJ.' + Buffer.from(JSON.stringify({
+      tid, exp: Date.now() / 1000 + 300, aud: 'https://graph.microsoft.com',
+    })).toString('base64url') + '.sig';
+    const state = makeMockSessionState();
+    const entry = makeAccessTokenEntry('graph', 'Calendars.ReadWrite');
+    entry.value = JSON.stringify({ ...JSON.parse(entry.value), secret: jwt(MOCK_TENANT_ID) });
+    state.origins[0].localStorage.push(entry);
+    vi.mocked(readSessionState).mockImplementation(() => structuredClone(state));
+    vi.mocked(fetch).mockResolvedValueOnce(failure === 'conflict'
+      ? Response.json({ ...makeTokenResponse('Calendars.ReadWrite'), access_token: jwt('other') })
+      : new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ id: 'event' }, { status: 201 }));
+    const result = await createCalendarEvent({
+      subject: 'Test', start: '2027-01-01', end: '2027-01-02', transactionId: 'aa5c44a6-ae09-4a51-8a33-5c346ef720d8',
+      attendees: ['person@example.com'], showAs: 'free', body: '', isReminderOn: false,
+    });
+    expect(writeSessionState).not.toHaveBeenCalled();
+    if (failure === 'conflict') {
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ ok: false, error: { code: 'AUTH_INTERACTION_REQUIRED' } });
+    } else {
+      expect(result).toEqual({ ok: true, value: { id: 'event' } });
+    }
+  });
+
+  it('does not reuse a still-live search token after conflicting renewal', async () => {
+    vi.stubEnv('MSTEAMS_ACCESS_MODE', 'readOnly');
+    const state = makeMockSessionState();
+    const jwt = (tid: string) => 'eyJ.' + Buffer.from(JSON.stringify({ tid, exp: Date.now() / 1000 + 300 })).toString('base64url') + '.sig';
+    const entry = state.origins[0].localStorage[1];
+    const scope = 'https://substrate.office.com/SubstrateSearch';
+    entry.value = JSON.stringify({ ...JSON.parse(entry.value), target: scope, secret: jwt(MOCK_TENANT_ID) });
+    vi.mocked(readSessionState).mockImplementation(() => structuredClone(state));
+    vi.mocked(fetch).mockImplementation(async url => String(url).includes('authsvc.teams.microsoft.com')
+      ? Response.json({ tokens: { skypeToken: 'new-skype-token', expiresIn: 86400 } })
+      : Response.json({ ...makeTokenResponse(scope), access_token: jwt('other') }));
+    expect(await requireSubstrateTokenAsync()).toMatchObject({ ok: false, error: { code: 'AUTH_INTERACTION_REQUIRED' } });
+    expect(writeSessionState).not.toHaveBeenCalled();
+  });
+
+  it('does not persist malformed token responses', async () => {
+    const state = makeMockSessionState();
+    vi.mocked(readSessionState).mockReturnValue(state);
+    vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify({ scope: 'unexpected' })));
+    expect(await refreshTokensViaHttp('graph')).toMatchObject({ ok: false });
+    expect(writeSessionState).not.toHaveBeenCalled();
+  });
+
   it('refreshes all tokens successfully', async () => {
     const state = makeMockSessionState();
     vi.mocked(readSessionState).mockReturnValue(state);
-    vi.mocked(getTeamsOrigin).mockReturnValue(state.origins[0]);
 
     // Mock Azure AD token endpoint responses
     vi.mocked(fetch).mockImplementation(async (url: RequestInfo | URL) => {
@@ -234,7 +306,6 @@ describe('refreshTokensViaHttp', () => {
   it('updates skypetoken_asm cookies in session state', async () => {
     const state = makeMockSessionState();
     vi.mocked(readSessionState).mockReturnValue(state);
-    vi.mocked(getTeamsOrigin).mockReturnValue(state.origins[0]);
 
     vi.mocked(fetch).mockImplementation(async (url: RequestInfo | URL) => {
       const urlStr = String(url);
@@ -269,7 +340,6 @@ describe('refreshTokensViaHttp', () => {
   it('handles Azure AD error (expired refresh token)', async () => {
     const state = makeMockSessionState();
     vi.mocked(readSessionState).mockReturnValue(state);
-    vi.mocked(getTeamsOrigin).mockReturnValue(state.origins[0]);
 
     vi.mocked(fetch).mockImplementation(async () => {
       return new Response(JSON.stringify({
@@ -291,7 +361,6 @@ describe('refreshTokensViaHttp', () => {
   it.each([400, 401])('core refresh never requests Assignments even when it would fail with HTTP %s', async (status) => {
     const state = makeMockSessionState();
     vi.mocked(readSessionState).mockReturnValue(state);
-    vi.mocked(getTeamsOrigin).mockReturnValue(state.origins[0]);
 
     vi.mocked(fetch).mockImplementation(async (url: RequestInfo | URL, init?: RequestInit) => {
       if (String(url).includes('login.microsoftonline.com')) {
@@ -333,7 +402,6 @@ describe('refreshTokensViaHttp', () => {
   it('continues with remaining scopes if one fails with network error', async () => {
     const state = makeMockSessionState();
     vi.mocked(readSessionState).mockReturnValue(state);
-    vi.mocked(getTeamsOrigin).mockReturnValue(state.origins[0]);
 
     let callCount = 0;
     vi.mocked(fetch).mockImplementation(async (url: RequestInfo | URL) => {
@@ -368,7 +436,6 @@ describe('refreshTokensViaHttp', () => {
   it('handles skype token exchange failure gracefully', async () => {
     const state = makeMockSessionState();
     vi.mocked(readSessionState).mockReturnValue(state);
-    vi.mocked(getTeamsOrigin).mockReturnValue(state.origins[0]);
 
     vi.mocked(fetch).mockImplementation(async (url: RequestInfo | URL) => {
       const urlStr = String(url);
@@ -394,7 +461,6 @@ describe('refreshTokensViaHttp', () => {
   it('updates MSAL access token cache entries in localStorage', async () => {
     const state = makeMockSessionState();
     vi.mocked(readSessionState).mockReturnValue(state);
-    vi.mocked(getTeamsOrigin).mockReturnValue(state.origins[0]);
 
     vi.mocked(fetch).mockImplementation(async (url: RequestInfo | URL) => {
       const urlStr = String(url);
@@ -440,7 +506,6 @@ describe('refreshTokensViaHttp', () => {
   it('updates refresh token when Azure AD rotates it', async () => {
     const state = makeMockSessionState();
     vi.mocked(readSessionState).mockReturnValue(state);
-    vi.mocked(getTeamsOrigin).mockReturnValue(state.origins[0]);
 
     vi.mocked(fetch).mockImplementation(async (url: RequestInfo | URL) => {
       const urlStr = String(url);
@@ -492,7 +557,6 @@ describe('refreshTokensViaHttp', () => {
   ])('keeps Assignments refusal distinct from expired auth: %s', async (description, code) => {
     const state = makeMockSessionState();
     vi.mocked(readSessionState).mockReturnValue(state);
-    vi.mocked(getTeamsOrigin).mockReturnValue(state.origins[0]);
     vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ error_description: description }), { status: 400 }));
     expect(await refreshTokensViaHttp('assignments')).toMatchObject({ ok: false, error: { code } });
     expect(fetch).toHaveBeenCalledTimes(1);
@@ -507,7 +571,6 @@ describe('refreshTokensViaHttp', () => {
     const originalGraph = graphEntry.value;
     const accessToken = `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ aud: '8f348934-64be-4bb2-bc16-c54c96789f43', exp: Date.now() / 1000 + 3600 })).toString('base64url')}.sig`;
     vi.mocked(readSessionState).mockReturnValue(state);
-    vi.mocked(getTeamsOrigin).mockReturnValue(state.origins[0]);
     vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({
       ...makeTokenResponse('EduAssignments.ReadWrite'), access_token: accessToken,
     }), { status: 200 }));
@@ -532,7 +595,6 @@ describe('refreshTokensViaHttp', () => {
     const originalAssignments = assignmentsEntry.value;
     const accessToken = jwt({ aud: 'https://graph.microsoft.com', exp: Date.now() / 1000 + 3600 });
     vi.mocked(readSessionState).mockReturnValue(state);
-    vi.mocked(getTeamsOrigin).mockReturnValue(state.origins[0]);
     vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({
       ...makeTokenResponse('Files.ReadWrite.All'), access_token: accessToken,
     }), { status: 200 }));
@@ -548,7 +610,6 @@ describe('refreshTokensViaHttp', () => {
   it('reports a Graph consent refusal as access denied, not an expired login', async () => {
     const state = makeMockSessionState();
     vi.mocked(readSessionState).mockReturnValue(state);
-    vi.mocked(getTeamsOrigin).mockReturnValue(state.origins[0]);
     vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ error_description: 'AADSTS65001: Consent required.' }), { status: 400 }));
     expect(await refreshTokensViaHttp('graph')).toMatchObject({ ok: false, error: { code: 'ACCESS_DENIED', message: expect.stringContaining('Microsoft Graph') } });
   });

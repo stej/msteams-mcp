@@ -3,6 +3,7 @@
  */
 
 import { z } from 'zod';
+import { isTeamsId } from '../security/network-policy.js';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { RegisteredTool, ToolResult } from './index.js';
 import { listTeamTags } from '../api/tags-api.js';
@@ -13,7 +14,7 @@ import { handleApiResult } from './index.js';
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const GetTagsInputSchema = z.object({
-  teamId: z.string().min(1, 'Team ID cannot be empty'),
+  teamId: z.string().refine(isTeamsId),
   query: z.string().optional(),
 });
 

@@ -30,7 +30,7 @@ import { refreshTokensViaHttp, type OnDemandResource } from './token-refresh-htt
 import { createBrowserContext, closeBrowser } from '../browser/context.js';
 import { ensureAuthenticated } from '../browser/auth.js';
 import * as log from '../utils/logger.js';
-import { isReadOnly } from '../security/access-policy.js';
+import { getAccessMode } from '../security/access-policy.js';
 
 /** Serialize refreshes because both HTTP and browser flows replace session state. */
 let refreshQueue: Promise<unknown> = Promise.resolve();
@@ -87,13 +87,14 @@ async function refreshCoreTokens(): Promise<Result<void>> {
   // session state is sufficient to acquire new resource tokens.
   const httpResult = await refreshTokensViaHttp();
   if (httpResult.ok && extractSubstrateToken()) return ok(undefined);
+  if (!httpResult.ok && httpResult.error.code === ErrorCode.AUTH_INTERACTION_REQUIRED) return httpResult;
 
-  if (isReadOnly()) {
+  if (getAccessMode() !== 'fullAccess') {
     // Preserve HTTP failure semantics without loading the Teams web application.
     if (!httpResult.ok) return httpResult;
     return err(createError(
       ErrorCode.AUTH_INTERACTION_REQUIRED,
-      'HTTP token refresh did not yield a usable token. Automatic browser fallback is disabled in readOnly mode.',
+      `HTTP token refresh did not yield a usable token. Automatic browser fallback is disabled in ${getAccessMode()} mode.`,
       { retryable: false, suggestions: [
         'Authenticate with teams_login only when the user explicitly authorizes sign-in',
       ] },
@@ -130,18 +131,17 @@ async function refreshViaHeadlessBrowser(): Promise<Result<void>> {
     if (!extractSubstrateToken()) {
       return err(createError(
         ErrorCode.AUTH_EXPIRED,
-        'ACTION REQUIRED: Token refresh failed. You MUST call teams_login to re-authenticate.',
+        'Token refresh failed.',
       ));
     }
     return ok(undefined);
-  } catch (error) {
+  } catch {
     if (manager) {
       await closeBrowser(manager, false).catch(() => {});
     }
-    const message = error instanceof Error ? error.message : 'Unknown error';
     return err(createError(
       ErrorCode.UNKNOWN,
-      `Token refresh via browser failed: ${message}. Call teams_login to re-authenticate.`,
+      'Browser refresh failed. Ask the user before signing in again.',
     ));
   }
 }

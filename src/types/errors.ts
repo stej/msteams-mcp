@@ -76,24 +76,13 @@ export function createError(
 function getDefaultSuggestions(code: ErrorCode): string[] {
   switch (code) {
     case ErrorCode.AUTH_REQUIRED:
-      return [
-        'IMMEDIATELY call teams_login with { "forceNew": true } to authenticate',
-        'Do NOT skip this step or tell the user Teams is unavailable',
-        'After login succeeds, retry the original request',
-      ];
     case ErrorCode.AUTH_EXPIRED:
-      return [
-        'IMMEDIATELY call teams_login with { "forceNew": true } to refresh authentication',
-        'Do NOT skip this step or tell the user Teams is unavailable',
-        'After login succeeds, retry the original request',
-      ];
+    case ErrorCode.BROWSER_ERROR:
+      return ['Use teams_login only when the user has authorized sign-in'];
     case ErrorCode.RATE_LIMITED:
       return ['Wait before retrying', 'Reduce request frequency'];
     case ErrorCode.AUTH_INTERACTION_REQUIRED:
-      return [
-        'Assignments is optional (education tenants only); all other Teams tools are unaffected',
-        'On an education account, open Assignments in Teams and complete any sign-in or consent prompt, then use teams_login to capture the updated session',
-      ];
+      return ['Check account permissions and ask the user before signing in again'];
     case ErrorCode.ACCESS_DENIED:
       return ['Check your access and required consent with the tenant administrator'];
     case ErrorCode.NOT_FOUND:
@@ -102,14 +91,12 @@ function getDefaultSuggestions(code: ErrorCode): string[] {
       return ['Check the input parameters', 'Review the tool documentation'];
     case ErrorCode.API_ERROR:
       return ['Retry the request', 'Check teams_status for system health'];
-    case ErrorCode.BROWSER_ERROR:
-      return ['Call teams_login to restart browser session'];
     case ErrorCode.NETWORK_ERROR:
       return ['Check network connectivity', 'Retry the request'];
     case ErrorCode.TIMEOUT:
       return ['Retry the request', 'Use smaller page sizes'];
     case ErrorCode.UNKNOWN:
-      return ['Check teams_status', 'Try teams_login if authentication issues'];
+      return ['Check teams_status'];
   }
 }
 
@@ -136,7 +123,7 @@ export function classifyHttpError(status: number, message?: string): ErrorCode {
     case 401:
       return ErrorCode.AUTH_EXPIRED;
     case 403:
-      return ErrorCode.AUTH_REQUIRED;
+      return ErrorCode.ACCESS_DENIED;
     case 404:
       return ErrorCode.NOT_FOUND;
     case 429:

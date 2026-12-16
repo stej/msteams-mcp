@@ -33,15 +33,22 @@ import { refreshTokensViaBrowser } from './auth/token-refresh.js';
 import { getFavorites } from './api/csa-api.js';
 
 // Tool registry
+import { canReplayTool } from './security/access-policy.js';
 import { getToolDefinitions, invokeTool } from './tools/registry.js';
 
 // Types
 import { ErrorCode, createError, type McpError } from './types/errors.js';
 import * as log from './utils/logger.js';
+import { requestSignal } from './utils/request-signal.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MCP Server Class
 // ─────────────────────────────────────────────────────────────────────────────
+
+// All transports in this process share one session. Never queue a request
+// across an explicit account change, even if the change eventually fails.
+let activeRequests = 0;
+let loginInProgress = false;
 
 /**
  * MCP Server for Teams integration.
@@ -86,13 +93,6 @@ export class TeamsServer {
       ],
     };
   }
-
-  // ───────────────────────────────────────────────────────────────────────────
-  // Auto-Login on Auth Failure
-  // ───────────────────────────────────────────────────────────────────────────
-
-  /** Auth tool names that should not trigger auto-login retry. */
-  private static readonly AUTH_TOOL_NAMES = new Set(['teams_login', 'teams_status']);
 
   // ───────────────────────────────────────────────────────────────────────────
   // Server Creation
@@ -142,9 +142,7 @@ export class TeamsServer {
     });
 
     // Handle resource reading
-    server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
-      const { uri } = request.params;
-
+    const readResource = async (uri: string) => {
       switch (uri) {
         case 'teams://me/profile': {
           const profile = getUserProfile();
@@ -211,7 +209,19 @@ export class TeamsServer {
         }
 
         default:
-          throw new Error(`Unknown resource: ${uri}`);
+          throw new Error('Unknown Teams resource.');
+      }
+    };
+
+    server.setRequestHandler(ReadResourceRequestSchema, async (request, { signal }) => {
+      if (loginInProgress) throw new Error('Teams sign-in in progress.');
+      activeRequests++;
+      try {
+        return await requestSignal.run(signal, readResource, request.params.uri);
+      } catch {
+        throw new Error('Teams resource unavailable.');
+      } finally {
+        activeRequests--;
       }
     });
 
@@ -221,31 +231,48 @@ export class TeamsServer {
     });
 
     // Handle tool calls (with auto-login retry for auth errors)
-    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
       const { name, arguments: args } = request.params;
+      const login = name === 'teams_login';
+      if (loginInProgress || (login && activeRequests > 0)) {
+        return this.formatError(createError(ErrorCode.ACCESS_DENIED,
+          'Sign-in needs exclusive access. Wait for active Teams requests to finish.',
+          { suggestions: ['Confirm the account before making a new request'] }));
+      }
+      activeRequests++;
+      if (login) loginInProgress = true;
 
       try {
-        const result = await invokeTool(name, args);
+        signal.throwIfAborted();
+        const result = await requestSignal.run(signal, invokeTool, name, args);
 
         if (result.success) {
           return this.formatSuccess(result.data);
         }
 
-        // Auto-login retry for auth errors (skip for login/status tools themselves)
+        const replayable = canReplayTool(name, args);
+        if (!replayable && (result.error.retryable ||
+          [ErrorCode.API_ERROR, ErrorCode.TIMEOUT, ErrorCode.NETWORK_ERROR].includes(result.error.code))) {
+          return this.formatError({ ...result.error, retryable: false,
+            suggestions: ['Check the result in Teams before repeating the operation'] });
+        }
+
+        // Re-authenticate only for reads.
         const isAuthError = result.error.code === ErrorCode.AUTH_REQUIRED || result.error.code === ErrorCode.AUTH_EXPIRED;
-        if (isAuthError && !TeamsServer.AUTH_TOOL_NAMES.has(name)) {
+        if (isAuthError && replayable && !signal.aborted) {
           log.warn('auto-login', `Tool '${name}' returned ${result.error.code}, attempting automatic re-authentication...`);
           // HTTP refresh, then headless browser SSO; concurrent calls share one attempt
           const refresh = await refreshTokensViaBrowser();
 
+          signal.throwIfAborted();
           if (refresh.ok) {
             log.info('auto-login', 'Re-authentication succeeded, retrying tool...');
-            const retryResult = await invokeTool(name, args);
+            const retryResult = await requestSignal.run(signal, invokeTool, name, args);
             if (retryResult.success) {
               return this.formatSuccess(retryResult.data);
             }
             // Retry also failed after successful re-auth — log for diagnostics
-            log.error('auto-login', `Retry failed after successful re-authentication: ${retryResult.error.message}`);
+            log.error('auto-login', `Retry failed after successful re-authentication: ${retryResult.error.code}`);
             return this.formatError(retryResult.error);
           }
 
@@ -263,14 +290,12 @@ export class TeamsServer {
         }
 
         return this.formatError(result.error);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-
-        return this.formatError(createError(
-          ErrorCode.UNKNOWN,
-          message,
-          { retryable: false }
-        ));
+      } catch {
+        return this.formatError(createError(ErrorCode.UNKNOWN,
+          'Teams operation failed. Check the local diagnostics.', { retryable: false }));
+      } finally {
+        if (login) loginInProgress = false;
+        activeRequests--;
       }
     });
 

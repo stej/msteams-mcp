@@ -3,10 +3,11 @@
  */
 
 import { z } from 'zod';
+import { isTeamsId } from '../security/network-policy.js';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { RegisteredTool, ToolResult } from './index.js';
 import { handleApiResult } from './index.js';
-import { getCalendarView } from '../api/calendar-api.js';
+import { createCalendarEvent, getCalendarView } from '../api/calendar-api.js';
 import { getTranscriptContent } from '../api/transcript-api.js';
 import {
   DEFAULT_MEETING_LIMIT,
@@ -20,12 +21,13 @@ import {
 export const GetMeetingsInputSchema = z.object({
   startDate: z.string().optional(),
   endDate: z.string().optional(),
+  includeAppointmentsAndAllDay: z.boolean().optional(),
   limit: z.number().min(1).max(MAX_MEETING_LIMIT).optional().default(DEFAULT_MEETING_LIMIT),
 });
 
 export const GetTranscriptInputSchema = z.object({
-  threadId: z.string().min(1),
-  meetingDate: z.string().optional(),
+  threadId: z.string().refine(isTeamsId),
+  meetingDate: z.union([z.iso.date(), z.iso.datetime({ offset: true, local: true })]).optional(),
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -46,6 +48,10 @@ const getMeetingsToolDefinition: Tool = {
         type: 'string',
         description: 'End of date range (ISO 8601). Defaults to 7 days from now.',
       },
+      includeAppointmentsAndAllDay: {
+        type: 'boolean',
+        description: 'Include appointments and all-day events. Cancelled events remain excluded. Default: false.',
+      },
       limit: {
         type: 'number',
         description: 'Maximum number of meetings to return (default: 50, max: 200)',
@@ -65,6 +71,7 @@ async function handleGetMeetings(
   const result = await getCalendarView({
     startDate: input.startDate,
     endDate: input.endDate,
+    includeAppointmentsAndAllDay: input.includeAppointmentsAndAllDay,
     limit: input.limit,
   });
 
@@ -90,7 +97,7 @@ const getTranscriptToolDefinition: Tool = {
       },
       meetingDate: {
         type: 'string',
-        description: 'Optional ISO date/time of the meeting (e.g., the startTime from teams_get_meetings). Helps narrow the search for recurring meetings.',
+        description: 'Optional ISO date/time. Requires a verified recordingStartTime on that calendar day in the supplied offset (default UTC). The newest indexed match wins. Omit for the latest recording, including chat fallback where only recordingMessageTime (link posting time) may be available.',
       },
     },
     required: ['threadId'],
@@ -104,6 +111,9 @@ async function handleGetTranscript(
 
   return handleApiResult(result, (value) => ({
     meetingTitle: value.meetingTitle,
+    recordingStartTime: value.recordingStartTime,
+    recordingEndTime: value.recordingEndTime,
+    recordingMessageTime: value.recordingMessageTime,
     speakers: value.speakers,
     entryCount: value.entryCount,
     transcript: value.formattedText,
@@ -126,5 +136,28 @@ export const getTranscriptTool: RegisteredTool<typeof GetTranscriptInputSchema> 
   handler: handleGetTranscript,
 };
 
+const eventTime = z.union([z.iso.date(), z.iso.datetime({ precision: 0 })]);
+const eventSchema = z.strictObject({
+  subject: z.string().trim().min(1),
+  start: eventTime.describe('YYYY-MM-DD for all-day or YYYY-MM-DDTHH:mm:ssZ for timed events.'),
+  end: eventTime.describe('Exclusive end in the same format as start.'),
+  transactionId: z.uuid().describe('Unique UUID per event. Reuse for retries of the same event only.'),
+  body: z.string().default(''),
+  attendees: z.array(z.email()).default([]).describe('Required attendee emails. Graph sends an invitation to each address.'),
+  showAs: z.enum(['free', 'busy', 'tentative', 'oof', 'workingElsewhere']).default('busy'),
+  isReminderOn: z.boolean().default(false),
+}).refine(e => e.start.length === e.end.length && e.start < e.end,
+  'Use matching date formats and an end later than start.');
+
+const createEventTool: RegisteredTool<typeof eventSchema> = {
+  definition: {
+    name: 'teams_create_event',
+    description: 'Create a single event in your default Microsoft calendar (UTC). Invitations are sent only to specified attendees. Check the calendar before retrying an uncertain result.',
+    inputSchema: z.toJSONSchema(eventSchema, { io: 'input', target: 'draft-7' }) as Tool['inputSchema'],
+  },
+  schema: eventSchema,
+  handler: async input => handleApiResult(await createCalendarEvent(input), value => ({ id: value.id })),
+};
+
 /** All meeting-related tools. */
-export const meetingTools = [getMeetingsTool, getTranscriptTool];
+export const meetingTools = [getMeetingsTool, getTranscriptTool, createEventTool];

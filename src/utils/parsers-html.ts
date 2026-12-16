@@ -2,6 +2,7 @@
  * HTML parsing and escaping utilities.
  */
 
+import { Parser } from 'htmlparser2';
 import type { ExtractedLink } from '../types/teams.js';
 
 // Re-export ExtractedLink so existing imports from parsers.ts continue to work
@@ -19,46 +20,40 @@ export type { ExtractedLink };
 export function extractLinks(html: string): ExtractedLink[] {
   const links: ExtractedLink[] = [];
 
-  // <a href="...">text</a> - standard HTML links
-  for (const m of html.matchAll(/<a\s+[^>]*href=["'](?<url>[^"']+)["'][^>]*>(?<text>[\s\S]*?)<\/a>/gi)) {
-    const { url, text } = m.groups!;
-    if (url && !url.startsWith('javascript:')) {
-      links.push({ url, text: stripHtml(text) || url });
-    }
-  }
-
-  // <item type="..." uri="..."> - Teams recording/transcript URIs (attribute order may vary)
-  const itemTypeFirst = /<item\s+[^>]*type=["'](?<type>[^"']+)["'][^>]*uri=["'](?<uri>[^"']+)["'][^>]*>/gi;
-  const itemUriFirst = /<item\s+[^>]*uri=["'](?<uri>[^"']+)["'][^>]*type=["'](?<type>[^"']+)["'][^>]*>/gi;
   const seen = new Set<string>();
-  for (const re of [itemTypeFirst, itemUriFirst]) {
-    for (const m of html.matchAll(re)) {
-      const { type, uri } = m.groups!;
-      if (uri && !seen.has(uri)) {
-        seen.add(uri);
-        links.push({ url: uri, text: type, contentType: type });
+  let anchor: { url: string; text: string } | undefined;
+  new Parser({
+    onopentag(name, attrs) {
+      if (name === 'a') {
+        anchor = attrs.href && sanitizeLinkUrl(attrs.href) !== '#' ? { url: attrs.href, text: '' } : undefined;
       }
-    }
-  }
-
+      if (name === 'item' && attrs.type && attrs.uri && sanitizeLinkUrl(attrs.uri) !== '#' && !seen.has(attrs.uri)) {
+        seen.add(attrs.uri);
+        links.push({ url: attrs.uri, text: attrs.type, contentType: attrs.type });
+      }
+    },
+    ontext(text) {
+      if (anchor) anchor.text += text;
+    },
+    onclosetag(name) {
+      if (name === 'a' && anchor) {
+        links.push({ url: anchor.url, text: anchor.text.replace(/\s+/g, ' ').trim() || anchor.url });
+        anchor = undefined;
+      }
+    },
+  }).end(html);
   return links;
 }
 
-/**
- * Strips HTML tags from content for display.
- */
+/** Decode entities once and preserve word boundaries between tags. */
 export function stripHtml(html: string): string {
-  return html
-    .replace(/<[^>]*>/g, ' ')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&apos;/g, "'")
-    .replace(/\s+/g, ' ')
-    .trim();
+  let text = '';
+  new Parser({
+    onopentag() { text += ' '; },
+    ontext(value) { text += value; },
+    onclosetag() { text += ' '; },
+  }).end(html);
+  return text.replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -72,38 +67,16 @@ export function escapeHtmlChars(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
-/**
- * Extracts the lowercased URI scheme from a URL, or undefined if the URL is
- * relative (RFC 3986 §3.1).
- *
- * A scheme is the run of letters/digits/`+`/`-`/`.` that starts with a letter
- * and precedes the first `:` — but only when that `:` comes before any `/`, `?`
- * or `#`, so `path/to:thing`, `foo?a=b:c` and `#a:b` are correctly treated as
- * scheme-less relative URLs.
- */
-function urlScheme(url: string): string | undefined {
-  const colon = url.indexOf(':');
-  if (colon <= 0) return undefined;
-  const scheme = url.slice(0, colon);
-  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*$/.test(scheme)) return undefined;
-  // A `/`, `?` or `#` before the colon means the colon is inside a relative URL.
-  if (/[/?#]/.test(url.slice(0, colon))) return undefined;
-  return scheme.toLowerCase();
-}
-
-/**
- * Neutralises a link destination whose URL scheme is not on the allowlist.
- *
- * Only `http`, `https` and `mailto` (case-insensitive) are kept; any other
- * scheme (`javascript:`, `data:`, `vbscript:`, `file:`, …) is rewritten to `#`
- * so a link can never carry an executable scheme into a Teams-rendered message.
- * Scheme-less URLs — relative paths and fragment-only links — carry no
- * executable scheme and pass through unchanged.
- */
+/** Only HTTP(S), mail and local relative links are useful in messages. */
 export function sanitizeLinkUrl(url: string): string {
-  const scheme = urlScheme(url);
-  if (scheme !== undefined && !['http', 'https', 'mailto'].includes(scheme)) {
+  // Reject ambiguous whitespace, protocol-relative paths and Windows separators.
+  // eslint-disable-next-line no-control-regex
+  if (url !== url.trim() || /[\x00-\x1f\x7f\\]/.test(url) || url.startsWith('//')) return '#';
+  try {
+    const parsed = new URL(url, 'https://teams.microsoft.com');
+    if (parsed.username || parsed.password) return '#';
+    return ['https:', 'http:', 'mailto:'].includes(parsed.protocol) ? url : '#';
+  } catch {
     return '#';
   }
-  return url;
 }

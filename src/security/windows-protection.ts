@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-type Operation = 'Protect' | 'Unprotect' | 'SecureDirectory' | 'AssertLocalPath';
+type Operation = 'Protect' | 'Unprotect' | 'SecureDirectory' | 'AssertLocalPath' | 'CommitCredential';
 
 /** Fixed executable locations avoid resolving a credential helper through PATH. */
 export function windowsProtection(operation: Operation, value: Buffer): Buffer {

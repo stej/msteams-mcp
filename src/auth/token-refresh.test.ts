@@ -77,3 +77,20 @@ describe('refreshTokensViaBrowser', () => {
     expect(clearTokenCache).toHaveBeenCalledOnce();
   });
 });
+
+it('never includes raw browser errors in refresh diagnostics', async () => {
+  vi.stubEnv('MSTEAMS_ACCESS_MODE', 'fullAccess');
+  vi.mocked(refreshTokensViaHttp).mockResolvedValue(err(createError(ErrorCode.AUTH_EXPIRED, 'Expired')));
+  vi.mocked(createBrowserContext).mockRejectedValue(new Error('SYNTHETIC_BROWSER_SECRET'));
+  const result = await refreshTokensViaBrowser();
+  expect(result.ok).toBe(false);
+  expect(JSON.stringify(result)).not.toContain('SYNTHETIC_BROWSER_SECRET');
+});
+
+it('requires explicit user interaction instead of silent SSO for ambiguous accounts', async () => {
+  vi.stubEnv('MSTEAMS_ACCESS_MODE', 'fullAccess');
+  const failure = err(createError(ErrorCode.AUTH_INTERACTION_REQUIRED, 'Account selection required'));
+  vi.mocked(refreshTokensViaHttp).mockResolvedValue(failure);
+  expect(await refreshTokensViaBrowser()).toEqual(failure);
+  expect(createBrowserContext).not.toHaveBeenCalled();
+});

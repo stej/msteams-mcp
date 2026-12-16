@@ -9,21 +9,34 @@ const READ_TOOLS = new Set([
   'teams_get_shared_files', 'teams_get_tags', 'teams_list_assignments', 'teams_get_assignment',
 ]);
 
-export function isReadOnly(): boolean {
+export function getAccessMode() {
   const mode = process.env.MSTEAMS_ACCESS_MODE ?? 'readOnly';
-  if (mode !== 'readOnly' && mode !== 'fullAccess') {
-    throw new Error('MSTEAMS_ACCESS_MODE must be readOnly or fullAccess.');
+  if (mode !== 'readOnly' && mode !== 'readAndSend' && mode !== 'readSendCreate' && mode !== 'fullAccess') {
+    throw new Error('MSTEAMS_ACCESS_MODE must be readOnly, readAndSend, readSendCreate or fullAccess.');
   }
-  return mode === 'readOnly';
+  return mode;
+}
+
+export function isReadOnly(): boolean {
+  return getAccessMode() === 'readOnly';
 }
 
 export function isToolAllowed(name: string): boolean {
-  return !isReadOnly() || READ_TOOLS.has(name);
+  const mode = getAccessMode();
+  return mode === 'fullAccess' || READ_TOOLS.has(name)
+    || ((mode === 'readAndSend' || mode === 'readSendCreate') && name === 'teams_send_message')
+    || (mode === 'readSendCreate' && name === 'teams_create_event');
+}
+
+/** Auto-login must never replay a write or an explicit login. */
+export function canReplayTool(name: string, args: unknown): boolean {
+  return READ_TOOLS.has(name) && name !== 'teams_login' && name !== 'teams_status'
+    && !(name === 'teams_get_thread' && (args as { markRead?: boolean } | undefined)?.markRead);
 }
 
 /** Auth setup may save local credentials; resetting them requires full access. */
 export function hasReadOnlySideEffect(name: string, args: unknown): boolean {
-  if (!isReadOnly() || !args || typeof args !== 'object') return false;
+  if (getAccessMode() === 'fullAccess' || !args || typeof args !== 'object') return false;
   const input = args as Record<string, unknown>;
   return name === 'teams_get_thread' && input.markRead === true
     || name === 'teams_login' && input.forceNew === true;

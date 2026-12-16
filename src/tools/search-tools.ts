@@ -3,6 +3,7 @@
  */
 
 import { z } from 'zod';
+import { isTeamsId } from '../security/network-policy.js';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { RegisteredTool, ToolResult } from './index.js';
 import { handleApiResult } from './index.js';
@@ -31,9 +32,9 @@ export const SearchInputSchema = z.object({
 });
 
 export const GetThreadInputSchema = z.object({
-  conversationId: z.string().min(1, 'Conversation ID cannot be empty').optional(),
+  conversationId: z.string().refine(isTeamsId).optional(),
   fromUrl: z.string().min(1).optional(),
-  threadRootId: z.string().optional(),
+  threadRootId: z.string().regex(/^\d+$/).optional(),
   limit: z.number().min(1).max(MAX_THREAD_LIMIT).optional().default(DEFAULT_THREAD_LIMIT),
   markRead: z.boolean().optional().default(false),
   order: z.enum(['asc', 'desc']).optional().default('desc'),
@@ -225,7 +226,7 @@ async function handleGetThread(
         success: false,
         error: createError(
           ErrorCode.INVALID_INPUT,
-          `Could not parse a Teams message deep link from fromUrl: "${input.fromUrl}". Expected a "/l/message/..." link.`
+          'Expected a Teams HTTPS link to /l/message/ in fromUrl.'
         ),
       };
     }

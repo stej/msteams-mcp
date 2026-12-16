@@ -1,3 +1,4 @@
+import { isTeamsId, isTeamsUrl } from '../security/network-policy.js';
 import type { ChannelContext } from '../types/teams.js';
 
 /**
@@ -135,33 +136,17 @@ export interface ParsedMessageUrl {
  * or non-Teams URLs).
  */
 export function parseTeamsMessageUrl(url: string): ParsedMessageUrl | null {
-  const marker = '/l/message/';
-  const markerIndex = url.indexOf(marker);
-  if (markerIndex === -1) return null;
-
-  const rest = url.slice(markerIndex + marker.length);
-  const queryStart = rest.indexOf('?');
-  const path = queryStart === -1 ? rest : rest.slice(0, queryStart);
-  const query = queryStart === -1 ? '' : rest.slice(queryStart + 1);
-
-  const [rawConversationId = '', rawMessageId = ''] = path.split('/');
-  const conversationId = safeDecode(rawConversationId);
-  if (!conversationId) return null;
-
-  const messageId = safeDecode(rawMessageId) || undefined;
-
-  const parentMessageId = new URLSearchParams(query).get('parentMessageId');
-  const threadRootId = parentMessageId ? safeDecode(parentMessageId) : undefined;
-
-  return { conversationId, messageId, threadRootId: threadRootId || undefined };
-}
-
-/** Percent-decodes a URL component, returning the raw value if decoding fails. */
-function safeDecode(component: string): string {
+  if (!isTeamsUrl(url)) return null;
+  const parsed = new URL(url);
+  const match = /^\/l\/message\/([^/]+)\/(\d+)\/?$/.exec(parsed.pathname);
+  if (!match) return null;
+  const threadRootId = parsed.searchParams.get('parentMessageId') ?? undefined;
+  if (threadRootId !== undefined && !/^\d+$/.test(threadRootId)) return null;
   try {
-    return decodeURIComponent(component);
+    const conversationId = decodeURIComponent(match[1]);
+    return isTeamsId(conversationId) ? { conversationId, messageId: match[2], threadRootId } : null;
   } catch {
-    return component;
+    return null;
   }
 }
 

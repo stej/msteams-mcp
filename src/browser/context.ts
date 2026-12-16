@@ -4,7 +4,10 @@
  */
 import { chromium, type BrowserContext, type BrowserContextOptions, type Page } from 'playwright';
 import { ensureConfigDir, readSessionState, writeSessionState } from '../auth/session-store.js';
+import { extractSubstrateToken } from '../auth/token-extractor.js';
 import { clearRegionCache } from '../utils/auth-guards.js';
+
+const restoredSessions = new WeakMap<BrowserContext, ReturnType<typeof readSessionState>>();
 
 export interface BrowserManager {
   context: BrowserContext;
@@ -18,6 +21,7 @@ export async function createBrowserContext(
   const browser = await chromium.launch({
     headless,
     channel: 'chrome',
+    chromiumSandbox: true,
   });
   try {
     const state = readSessionState();
@@ -26,6 +30,7 @@ export async function createBrowserContext(
       acceptDownloads: false,
       storageState: state ? state as BrowserContextOptions['storageState'] : undefined,
     });
+    restoredSessions.set(context, state);
     const page = await context.newPage();
     return { context, page };
   } catch {
@@ -35,7 +40,9 @@ export async function createBrowserContext(
 }
 
 export async function saveSessionState(context: BrowserContext): Promise<void> {
-  writeSessionState(await context.storageState());
+  const state = await context.storageState();
+  if (!extractSubstrateToken(state)) throw new Error('A live Teams session is required.');
+  writeSessionState(state, restoredSessions.get(context) ?? null);
   clearRegionCache();
 }
 

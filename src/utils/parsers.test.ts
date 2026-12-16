@@ -1642,3 +1642,10 @@ describe('parseTeamsMessageUrl', () => {
     expect(parseTeamsMessageUrl('https://teams.microsoft.com/l/message//170')).toBeNull();
   });
 });
+
+it.each([' JavaScript:bad', 'DATA:text/plain,test', 'java\tscript:bad', 'file:///test', '//other.invalid/doc'])(
+  'rejects unsafe links from markdown, Teams messages and recording metadata (%s)', url => {
+    expect(sanitizeLinkUrl(url)).toBe('#');
+    expect(extractLinks('<a href="' + url + '">Test</a><item type="attachment" uri="' + url + '">')).toEqual([]);
+  },
+);

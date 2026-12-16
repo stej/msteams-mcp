@@ -6,6 +6,14 @@
  * emoji only appear on a TTY, so piped output stays clean.
  */
 
+import { stripVTControlCharacters } from 'node:util';
+
+/** Strip remote terminal instructions before applying our own formatting. */
+export function terminalText(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
+}
+
 const COLOUR = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
 
 export const bold = (text: string): string => (COLOUR ? `\x1b[1m${text}\x1b[0m` : text);
@@ -24,7 +32,7 @@ const HEADLINE_KEYS = ['content', 'displayName', 'subject', 'name', 'topic', 'ti
 const META_KEYS = new Set(['success', 'pagination', 'resultCount', 'count', 'total']);
 
 export function oneLine(text: string, max = termWidth() - 4): string {
-  const flat = text.replace(/\s+/g, ' ').trim();
+  const flat = terminalText(text).replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
@@ -49,7 +57,7 @@ export function summarise(value: unknown, max = termWidth() - 4, depth = 0): str
 
   if (typeof value === 'object') {
     const label = objectLabel(value as Record<string, unknown>);
-    if (label !== null) return label;
+    if (label !== null) return oneLine(label, max);
     if (depth > 0) return oneLine(JSON.stringify(value), max);
     // No name to show, so inline the fields: `available=true, expiresAt=...`.
     const parts = Object.entries(value as Record<string, unknown>)
@@ -80,13 +88,13 @@ function printFields(record: Record<string, unknown>, indent: string, skip = new
     if (skip.has(key) || META_KEYS.has(key)) continue;
 
     if (indent === '' && isBlock(value)) {
-      console.log(dim(`${key}:`));
+      console.log(dim(`${oneLine(key)}:`));
       printFields(value as Record<string, unknown>, '  ');
       continue;
     }
 
     const text = summarise(value, termWidth() - indent.length - key.length - 3);
-    if (text) console.log(`${indent}${dim(`${key}:`)} ${text}`);
+    if (text) console.log(`${indent}${dim(`${oneLine(key)}:`)} ${text}`);
   }
 }
 
@@ -117,7 +125,7 @@ export function printResponse(response: Record<string, unknown>): void {
 
     const count = Number(response.resultCount ?? value.length);
     const label = count === 1 ? key.replace(/s$/, '') : key;
-    console.log(`${bold(String(count))} ${label}:\n`);
+    console.log(`${bold(String(count))} ${oneLine(label)}:\n`);
     value.forEach((item, index) => printItem(item, offset + index + 1));
     printFields(response, '', new Set([key]));
   } else {
@@ -127,18 +135,18 @@ export function printResponse(response: Record<string, unknown>): void {
   const pagination = response.pagination as Record<string, unknown> | undefined;
   if (pagination) {
     const total = pagination.total !== undefined ? ` of ${pagination.total}` : '';
-    console.log(dim(`\nShowing ${pagination.returned}${total} (from ${pagination.from}, size ${pagination.size})`));
-    if (pagination.hasMore) console.log(dim(`More available: --from ${pagination.nextFrom}`));
+    console.log(dim(terminalText(`\nShowing ${pagination.returned}${total} (from ${pagination.from}, size ${pagination.size})`)));
+    if (pagination.hasMore) console.log(dim(terminalText(`More available: --from ${pagination.nextFrom}`)));
   }
 }
 
 /** Prints a failed tool response to stderr. */
 export function printFailure(response: Record<string, unknown>): void {
-  console.error(`${icon('❌')}${response.error ?? 'Unknown error'}`);
-  if (response.errorCode) console.error(dim(`   code: ${response.errorCode}`));
+  console.error(`${icon('❌')}${terminalText(String(response.error ?? 'Unknown error'))}`);
+  if (response.errorCode) console.error(dim(`   code: ${oneLine(String(response.errorCode))}`));
   const suggestions = response.suggestions;
   if (Array.isArray(suggestions)) {
-    for (const suggestion of suggestions) console.error(dim(`   try: ${suggestion}`));
+    for (const suggestion of suggestions) console.error(dim(`   try: ${oneLine(String(suggestion))}`));
   }
 }
 

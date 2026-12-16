@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { encrypt, decrypt } from './crypto.js';
-import { assertLocalPath, secureDirectory } from '../security/windows-protection.js';
+import { assertLocalPath, secureDirectory, windowsProtection } from '../security/windows-protection.js';
 import * as log from '../utils/logger.js';
 
 vi.mock('fs', () => ({
@@ -10,7 +10,7 @@ vi.mock('fs', () => ({
 }));
 vi.mock('./crypto.js', () => ({ encrypt: vi.fn(), decrypt: vi.fn() }));
 vi.mock('../security/windows-protection.js', () => ({
-  assertLocalPath: vi.fn(), secureDirectory: vi.fn(),
+  assertLocalPath: vi.fn(), secureDirectory: vi.fn(), windowsProtection: vi.fn(),
 }));
 vi.mock('../utils/logger.js', () => ({ error: vi.fn() }));
 
@@ -70,6 +70,7 @@ describe('protected credential storage', () => {
     expect(assertLocalPath).toHaveBeenCalled();
     for (const access of fileOperations) expect(access).not.toHaveBeenCalled();
     expect(secureDirectory).not.toHaveBeenCalled();
+    expect(windowsProtection).not.toHaveBeenCalled();
     expect(encrypt).not.toHaveBeenCalled();
     expect(decrypt).not.toHaveBeenCalled();
   });
@@ -96,8 +97,9 @@ describe('protected credential storage', () => {
     const store = await import('./session-store.js');
     store.ensureConfigDir();
     store.clearAllLocalData();
-    expect(fs.unlinkSync).toHaveBeenCalledTimes(2);
-    expect(fs.unlinkSync).toHaveBeenCalledWith(store.SESSION_STATE_PATH);
+    expect(windowsProtection).toHaveBeenCalledWith('CommitCredential',
+      Buffer.from(JSON.stringify({ path: store.SESSION_STATE_PATH, encrypted: null })));
+    expect(fs.unlinkSync).toHaveBeenCalledOnce();
     expect(fs.unlinkSync).toHaveBeenCalledWith(store.TOKEN_CACHE_PATH);
     expect(fs.rmSync).not.toHaveBeenCalled();
     store.ensureConfigDir();

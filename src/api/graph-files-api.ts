@@ -24,6 +24,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { httpRequest } from '../utils/http.js';
+import { requestSignal, withRequestCancellation, cancellationError } from '../utils/request-signal.js';
 import { type Result, ok, err } from '../types/result.js';
 import { ErrorCode, createError } from '../types/errors.js';
 import { requireGraphTokenAsync } from '../utils/auth-guards.js';
@@ -125,6 +126,10 @@ export async function downloadFile(url: string, outputPath: string): Promise<Res
     return err(createError(ErrorCode.API_ERROR, 'Microsoft Graph did not return a SharePoint download link for this file', { retryable: false }));
   }
 
+  if (item.size === undefined || !Number.isSafeInteger(item.size) || item.size < 0) {
+    return err(createError(ErrorCode.API_ERROR, 'Graph did not return a valid file size.', { retryable: false }));
+  }
+
   const saved = await streamToFile(downloadUrl, outputPath, item.size);
   if (!saved.ok) return saved;
   return ok({
@@ -140,8 +145,10 @@ export async function downloadFile(url: string, outputPath: string): Promise<Res
 async function streamToFile(
   url: string,
   outputPath: string,
-  expectedSize: number | undefined,
+  expectedSize: number,
 ): Promise<Result<{ size: number; sha256: string; contentType?: string }>> {
+  const request = requestSignal.getStore();
+  if (request?.aborted) return err(cancellationError());
   let file;
   try {
     // Exclusive creation: never overwrite an existing file or follow a symlink.
@@ -154,16 +161,19 @@ async function streamToFile(
   }
 
   const controller = new AbortController();
+  const signal = withRequestCancellation(controller.signal);
   let timer = setTimeout(() => controller.abort(), DOWNLOAD_INACTIVITY_TIMEOUT_MS);
   const touch = () => {
     clearTimeout(timer);
     timer = setTimeout(() => controller.abort(), DOWNLOAD_INACTIVITY_TIMEOUT_MS);
   };
+  const excess = new Error('Download exceeds the file size reported by Graph.');
   let complete = false;
   try {
     // No Authorization header: the link is pre-authenticated. Refuse redirects
     // so a sign-in page can never be saved as file contents.
-    const response = await fetch(url, { redirect: 'error', signal: controller.signal });
+    signal.throwIfAborted();
+    const response = await fetch(url, { redirect: 'error', signal });
     if (!response.ok || !response.body) {
       return err(createError(ErrorCode.API_ERROR, `File download failed: HTTP ${response.status}`,
         { retryable: response.status >= 500 }));
@@ -172,20 +182,24 @@ async function streamToFile(
     let size = 0;
     const meter = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
+        if (size + chunk.length > expectedSize) return callback(excess);
         touch();
         hash.update(chunk);
         size += chunk.length;
         callback(null, chunk);
       },
     });
-    await pipeline(Readable.fromWeb(response.body as WebReadableStream<Uint8Array>), meter, file.createWriteStream());
-    if (expectedSize !== undefined && size !== expectedSize) {
+    await pipeline(Readable.fromWeb(response.body as WebReadableStream<Uint8Array>), meter, file.createWriteStream(), { signal });
+    signal.throwIfAborted();
+    if (size !== expectedSize) {
       return err(createError(ErrorCode.API_ERROR,
         `Download was incomplete: received ${size} of ${expectedSize} bytes`, { retryable: true }));
     }
     complete = true;
     return ok({ size, sha256: hash.digest('hex'), contentType: response.headers.get('content-type') ?? undefined });
-  } catch {
+  } catch (error) {
+    if (request?.aborted) return err(cancellationError());
+    if (error === excess) return err(createError(ErrorCode.API_ERROR, excess.message, { retryable: false }));
     const timedOut = controller.signal.aborted;
     return err(createError(timedOut ? ErrorCode.TIMEOUT : ErrorCode.NETWORK_ERROR,
       timedOut

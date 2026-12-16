@@ -3,7 +3,7 @@
  */
 
 import { createRequire } from 'module';
-import { isReadOnly } from '../security/access-policy.js';
+import { getAccessMode } from '../security/access-policy.js';
 import { z } from 'zod';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { RegisteredTool, ToolResult } from './index.js';
@@ -43,13 +43,13 @@ export const LoginInputSchema = z.object({
 
 const loginToolDefinition: Tool = {
   name: 'teams_login',
-  description: 'Trigger manual login flow for Microsoft Teams. Use this if the session has expired or you need to switch accounts.',
+  description: 'Sign in to Microsoft Teams only when the user explicitly authorizes sign-in.',
   inputSchema: {
     type: 'object',
     properties: {
       forceNew: {
         type: 'boolean',
-        description: 'Delete all previous login data (browser profile, cookies, saved session, every previously signed-in account) and sign in from scratch in a visible browser. Use to switch accounts or recover a broken session (default: false)',
+        description: 'Requires fullAccess and explicit user approval. Clear this server’s saved session and token cache before signing in through a visible browser (default: false).',
       },
     },
   },
@@ -254,7 +254,7 @@ async function handleStatus(): Promise<ToolResult> {
     success: true,
     data: {
       version: pkg.version,
-      accessMode: isReadOnly() ? 'readOnly' : 'fullAccess',
+      accessMode: getAccessMode(),
       directApi: {
         available: tokenStatus.hasToken,
         expiresAt: tokenStatus.expiresAt,

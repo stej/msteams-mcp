@@ -1,3 +1,4 @@
+import sanitizeHtml from 'sanitize-html';
 import { hasReliableLinkContext } from '../utils/parsers-identifiers.js';
 /**
  * Chat Service API - Messaging operations.
@@ -12,7 +13,7 @@ import { ErrorCode, createError } from '../types/errors.js';
 import { type Result, ok, err } from '../types/result.js';
 import { getUserDisplayName } from '../auth/token-extractor.js';
 import { requireMessageAuth, requireMessageAuthWithConfig, getTeamsBaseUrl, getTenantId } from '../utils/auth-guards.js';
-import { stripHtml, extractLinks, getConversationType, buildMessageLink, buildOneOnOneConversationId, extractObjectId, markdownToTeamsHtml, hasMarkdownFormatting, escapeHtmlChars, sanitizeLinkUrl, parseReactions, type ExtractedLink, type Reaction, type ReactionSummary } from '../utils/parsers.js';
+import { stripHtml, extractLinks, getConversationType, buildMessageLink, buildOneOnOneConversationId, extractObjectId, markdownToTeamsHtml, hasMarkdownFormatting, escapeHtmlChars, parseReactions, type ExtractedLink, type Reaction, type ReactionSummary } from '../utils/parsers.js';
 import { resolveNames } from './profile-api.js';
 import { loadChannelContexts } from './channel-context.js';
 import type { ChannelContext } from '../types/teams.js';
@@ -125,7 +126,7 @@ export interface SendMessageOptions {
   /**
    * Schedule the message for future delivery. ISO 8601 (e.g.
    * "2026-04-11T09:00:00Z"); a timezone-less value is treated as UTC. Cannot be
-   * combined with mentions or a thread reply.
+   * combined with mentions, a subject, or a thread reply.
    */
   scheduleAt?: string;
 }
@@ -198,11 +199,11 @@ export async function sendMessage(
 
   // Scheduled send goes through the chatsvc drafts API (same as the Teams web
   // client). Drafts do not support mentions or thread replies.
-  if (scheduleAt) {
-    if (resolved.mentions.length > 0 || replyToMessageId) {
+  if (scheduleAt !== undefined) {
+    if (resolved.mentions.length > 0 || replyToMessageId || subject !== undefined) {
       return err(createError(
         ErrorCode.INVALID_INPUT,
-        'Scheduled messages cannot include @mentions or be thread replies. Remove scheduleAt, or the mention/replyToMessageId.'
+        'Scheduled messages cannot include @mentions, a subject, or be thread replies. Remove scheduleAt, or the mention/subject/replyToMessageId.'
       ));
     }
     const parsedTime = parseScheduleTime(scheduleAt);
@@ -225,6 +226,7 @@ export async function sendMessage(
         method: 'POST',
         headers: getMessagingHeaders(auth.skypeToken, auth.authToken, baseUrl),
         body: JSON.stringify(draftBody),
+        maxRetries: 1,
       }
     );
     if (!draftResponse.ok) {
@@ -257,6 +259,7 @@ export async function sendMessage(
   const url = CHATSVC_API.messages(region, conversationId, replyToMessageId, baseUrl);
   const requestInit = {
     method: 'POST' as const,
+    maxRetries: 1,
     headers: getMessagingHeaders(auth.skypeToken, auth.authToken, baseUrl),
     body: JSON.stringify(body),
   };
@@ -268,11 +271,12 @@ export async function sendMessage(
   // the Teams client does when starting a new chat) and retry once.
   if (!response.ok && response.error.code === ErrorCode.NOT_FOUND) {
     const memberIds = extractOneOnOneMemberIds(conversationId);
-    if (memberIds) {
+    const self = extractObjectId(auth.userMri);
+    if (self && memberIds?.every(id => extractObjectId(id) === id.toLowerCase())
+      && memberIds.some(id => id.toLowerCase() === self)) {
       const created = await createOneOnOneThread(region, baseUrl, auth.skypeToken, auth.authToken, memberIds);
-      if (created.ok) {
-        response = await httpRequest<{ OriginalArrivalTime?: number }>(url, requestInit);
-      }
+      if (!created.ok) return created;
+      response = await httpRequest<{ OriginalArrivalTime?: number }>(url, requestInit);
     }
   }
 
@@ -369,6 +373,7 @@ export async function getMessage(
 
   const content = msg.content || '';
   const contentType = msg.messagetype || 'Text';
+  const isPlainText = contentType === 'Text';
   const fromMri = msg.from || '';
   const displayName = msg.imdisplayname || msg.displayName;
 
@@ -390,7 +395,7 @@ export async function getMessage(
       })
     : undefined;
 
-  const links = extractLinks(content);
+  const links = isPlainText ? [] : extractLinks(content);
   const when = formatHumanReadableDate(timestamp);
 
   const { reactions, reactionSummary } = parseReactions(msg);
@@ -400,7 +405,7 @@ export async function getMessage(
 
   return ok({
     id,
-    content: stripHtml(content),
+    content: isPlainText ? content : stripHtml(content),
     contentType,
     sender: {
       mri: fromMri,
@@ -495,6 +500,7 @@ export async function getThreadMessages(
 
     const content = msg.content || '';
     const contentType = msg.messagetype || 'Text';
+    const isPlainText = contentType === 'Text';
 
     const fromMri = msg.from || '';
     const displayName = msg.imdisplayname || msg.displayName;
@@ -521,7 +527,7 @@ export async function getThreadMessages(
       : undefined;
 
     // Extract links before stripping HTML
-    const links = extractLinks(content);
+    const links = isPlainText ? [] : extractLinks(content);
 
     // Format human-readable date with day of week to help LLMs
     const when = formatHumanReadableDate(timestamp);
@@ -530,7 +536,7 @@ export async function getThreadMessages(
 
     messages.push({
       id,
-      content: stripHtml(content),
+      content: isPlainText ? content : stripHtml(content),
       contentType,
       sender: {
         mri: fromMri,
@@ -1101,89 +1107,14 @@ export function buildMentionsProperty(mentions: Mention[]): string {
  * Processes them in a single pass to avoid escaping conflicts.
  */
 export function parseContentWithMentionsAndLinks(content: string): { html: string; mentions: Mention[] } {
-  // Patterns for mentions and links
-  // Note: Link pattern uses [^)\s] to reject URLs with spaces
-  const mentionPattern = /@\[([^\]]+)\]\(([^)]+)\)/g;
-  const linkPattern = /(?<!@)\[([^\]]+)\]\((https?:\/\/[^)\s]+|mailto:[^)\s]+)\)/g;
-  
-  // Match type for tracking positions
-  interface Match {
-    index: number;
-    length: number;
-    type: 'mention' | 'link';
-    text: string;
-    target: string; // mri for mentions, url for links
-  }
-  
-  // Helper to find all matches for a pattern
-  const findAll = (pattern: RegExp, type: 'mention' | 'link'): Match[] => {
-    const results: Match[] = [];
-    let match;
-    while ((match = pattern.exec(content)) !== null) {
-      results.push({
-        index: match.index,
-        length: match[0].length,
-        type,
-        text: match[1],
-        target: match[2],
-      });
-    }
-    return results;
-  };
-  
-  // Find all mentions and links, then sort by position
-  const matches = [
-    ...findAll(mentionPattern, 'mention'),
-    ...findAll(linkPattern, 'link'),
-  ].sort((a, b) => a.index - b.index);
-  
-  // No mentions or links - use full markdown conversion
-  if (matches.length === 0) {
-    return { html: markdownToTeamsHtml(content), mentions: [] };
-  }
-  
-  // Strategy: replace mentions/links with unique placeholders, run the whole
-  // content through markdownToTeamsHtml (so links stay inline within their
-  // paragraph), then substitute placeholders back with actual HTML.
+  // Only rendered inline tokens produce notifications, in their visible order.
   const mentions: Mention[] = [];
-  const placeholders: Map<string, string> = new Map();
-  let mentionId = 0;
-  
-  // Build content with placeholders (process in reverse to preserve indices).
-  // Uses Unicode Private Use Area characters (U+E000, U+E001) as delimiters —
-  // these never appear in normal text, so they're safe as unique markers.
-  let placeholderContent = content;
-  for (let i = matches.length - 1; i >= 0; i--) {
-    const m = matches[i];
-    const placeholder = `\uE000MCP_PH_${i}\uE001`;
-    
-    let html: string;
-    if (m.type === 'mention') {
-      mentions.push({ mri: m.target, displayName: m.text });
-      html = buildMentionHtml(m.text, mentionId, m.target);
-      mentionId++;
-    } else {
-      const safeText = escapeHtmlChars(m.text);
-      const safeUrl = sanitizeLinkUrl(m.target).replace(/"/g, '&quot;');
-      html = `<a href="${safeUrl}">${safeText}</a>`;
-    }
-    placeholders.set(placeholder, html);
-    
-    placeholderContent = placeholderContent.substring(0, m.index) + placeholder + placeholderContent.substring(m.index + m.length);
-  }
-  
-  // Reverse mentions array since we processed in reverse order
-  mentions.reverse();
-  
-  // Convert the whole content (with placeholders) through markdown pipeline
-  let result = markdownToTeamsHtml(placeholderContent);
-  
-  // Substitute placeholders back with actual HTML
-  for (const [placeholder, html] of placeholders) {
-    result = result.replace(placeholder, html);
-  }
-  
-  return { html: result, mentions };
+  const html = markdownToTeamsHtml(content, (displayName, mri) => {
+    const itemId = mentions.length;
+    mentions.push({ displayName, mri });
+    return buildMentionHtml(displayName, itemId, mri);
+  });
+  return { html, mentions };
 }
 
 /** How message content should be interpreted before sending. */
@@ -1215,7 +1146,7 @@ function hasMentionOrLink(content: string): boolean {
  * - `text`: send verbatim as plain text — no markdown, mention or link
  *   processing. The escape hatch for content that should not be reinterpreted
  *   (e.g. `5*3*2`, `a_b_c`).
- * - `html`: caller-supplied Teams HTML, sent as `RichText/Html` unchanged.
+ * - `html`: caller-supplied Teams formatting with unsafe elements and attributes removed.
  * - `auto`: convert only when the content actually contains markdown formatting
  *   or mention/link syntax; otherwise send plain text.
  */
@@ -1227,7 +1158,17 @@ export function resolveMessageContent(
     case 'text':
       return { content, messagetype: 'Text', mentions: [] };
     case 'html':
-      return { content, messagetype: 'RichText/Html', mentions: [] };
+      return {
+        content: sanitizeHtml(content, {
+          allowedTags: ['p', 'div', 'br', 'b', 'strong', 'i', 'em', 'u', 's', 'del', 'span', 'pre', 'code',
+            'a', 'blockquote', 'ul', 'ol', 'li', 'hr', 'table', 'thead', 'tbody', 'tr', 'th', 'td'],
+          allowedAttributes: { a: ['href', 'title'] },
+          allowedSchemes: ['https', 'http', 'mailto'],
+          allowProtocolRelative: false,
+        }),
+        messagetype: 'RichText/Html',
+        mentions: [],
+      };
     case 'auto':
       if (!hasMarkdownFormatting(content) && !hasMentionOrLink(content)) {
         return { content, messagetype: 'Text', mentions: [] };
@@ -1267,7 +1208,12 @@ export function parseScheduleTime(
   if (!hasTimezone) normalized += 'Z';
 
   const epochMs = Date.parse(normalized);
-  if (Number.isNaN(epochMs)) {
+  // Date.parse normalizes impossible days. Check the source calendar date
+  // before applying its timezone offset (which can legitimately change the day).
+  const sourceDate = /^\d{4}-\d{2}-\d{2}(?=T)/.exec(normalized)?.[0];
+  const midnight = sourceDate ? Date.parse(sourceDate + 'T00:00:00Z') : NaN;
+  const validDay = !Number.isNaN(midnight) && new Date(midnight).toISOString().slice(0, 10) === sourceDate;
+  if (Number.isNaN(epochMs) || !validDay) {
     return err(createError(
       ErrorCode.INVALID_INPUT,
       `Invalid schedule time: "${input}". Use ISO 8601, e.g. "2026-04-11T09:00:00Z".`

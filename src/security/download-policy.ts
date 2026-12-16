@@ -17,7 +17,7 @@ export function resolveDownloadPath(value: string): string {
   const root = resolve(DOWNLOAD_DIR);
   const child = relative(root, target);
   if (!child || child.startsWith('..') || isAbsolute(child) || dirname(target) !== root
-    || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(win32.basename(target))) {
+    || /^(?:con|conin\$|conout\$|prn|aux|nul|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/i.test(win32.basename(target))) {
     throw new Error('Downloads must be saved directly inside the protected downloads directory.');
   }
   return target;

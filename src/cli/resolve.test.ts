@@ -146,3 +146,32 @@ describe('firstSentence', () => {
     }
   });
 });
+
+describe('explicit global boolean values', () => {
+  const parse = (name: string, argv: string[]) => parseToolArgs(tool(name), argv);
+  it('keeps --help true out of the tool invocation', () => {
+    const parsed = parse('teams_send_message', ['hello', '--help', 'true']);
+    expect(parsed).toEqual({ help: true, json: false, args: {} });
+  });
+  it('keeps --json true and false out of tool arguments', () => {
+    expect(parse('teams_search', ['hi', '--json', 'true'])).toEqual({ args: { query: 'hi' }, json: true, help: false });
+    expect(parse('teams_search', ['hi', '--json', 'false'])).toEqual({ args: { query: 'hi' }, json: false, help: false });
+  });
+});
+it('uses the last occurrence across boolean flags and aliases', () => {
+  const parse = (name: string, argv: string[]) => parseToolArgs(tool(name), argv);
+  expect(parse('teams_send_message', ['--help', 'false', '--help']).help).toBe(true);
+  expect(parse('teams_send_message', ['--help', 'false', '-h']).help).toBe(true);
+  expect(parse('teams_login', ['--force', 'false', '--forceNew']).args.forceNew).toBe(true);
+  expect(parse('teams_login', ['--force', '--forceNew', 'false']).args.forceNew).toBe(false);
+});
+it('keeps tokens after -- as literal positional content', () => {
+  expect(parseToolArgs(tool('teams_send_message'), ['--', '--help'])).toEqual({ args: { content: '--help' }, help: false, json: false });
+});
+it.each([
+  { argv: ['hi', '--to', '--json', '19:test'] },
+  { argv: ['--content', '--json', 'hello'] },
+  { argv: ['--content', '--help', 'true', 'hello'] },
+])('rejects a missing string value before boolean flags: $argv', ({ argv }) => {
+  expect(() => parseToolArgs(tool('teams_send_message'), argv)).toThrow(UsageError);
+});

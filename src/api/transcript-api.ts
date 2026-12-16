@@ -8,12 +8,13 @@
  * Flow: threadId → Substrate WorkingSetFiles (filter by MeetingThreadId) → parse TranscriptJson
  */
 
+import { z } from 'zod';
 import { httpRequest } from '../utils/http.js';
 import { type Result, ok, err } from '../types/result.js';
 import { ErrorCode, createError } from '../types/errors.js';
 import { requireMessageAuth, requireSubstrateTokenAsync } from '../utils/auth-guards.js';
 import { formatTranscriptText, parseVttTranscript, type TranscriptEntry } from '../utils/parsers.js';
-import { getThreadMessages } from './chatsvc-messaging.js';
+import { getThreadMessages, type ThreadMessage } from './chatsvc-messaging.js';
 import { isTranscriptUrl } from '../security/network-policy.js';
 import { MAX_THREAD_LIMIT } from '../constants.js';
 
@@ -31,6 +32,8 @@ export interface TranscriptResult {
   recordingStartTime?: string;
   /** When the recording ended. */
   recordingEndTime?: string;
+  /** Timestamp of the chat post when recording metadata is unavailable. */
+  recordingMessageTime?: string;
   /** Parsed transcript entries with timestamps and speakers. */
   entries: TranscriptEntry[];
   /** Formatted readable transcript text. */
@@ -44,6 +47,8 @@ export interface TranscriptResult {
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
+
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Substrate WorkingSetFiles endpoint for finding meeting recordings + transcripts. */
 const WORKING_SET_FILES_URL = 'https://substrate.office.com/api/beta/me/WorkingSetFiles/';
@@ -64,6 +69,30 @@ const WORKING_SET_SELECT = [
 // API Functions
 // ─────────────────────────────────────────────────────────────────────────────
 
+interface Recording {
+  ItemProperties?: { Default?: {
+    RecordingStartDateTime?: string;
+    RecordingEndDateTime?: string;
+    TranscriptJson?: string;
+  } };
+  Visualization?: { Title?: string };
+}
+
+const recordingTime = z.iso.datetime({ offset: true });
+
+function matchesDay(timestamp: string | undefined, dayStart: number | undefined): boolean {
+  if (dayStart === undefined) return true;
+  if (!timestamp || !recordingTime.safeParse(timestamp).success) return false;
+  const time = Date.parse(timestamp);
+  return time >= dayStart && time < dayStart + DAY_MS;
+}
+
+/** chatsvc falls back to the arrival time for a missing ID and can synthesize
+ * "now" for an unreadable ID with no timestamp. Don't report a guessed date. */
+function chatPostTime(message: ThreadMessage): string | undefined {
+  return /^[1-9]\d{12}$/.test(message.id) || message.id === message.timestamp ? message.timestamp : undefined;
+}
+
 /**
  * Gets the transcript for a meeting by its thread ID.
  * 
@@ -82,21 +111,24 @@ export async function getTranscriptContent(
   if (!authResult.ok) return authResult;
   const token = authResult.value;
 
-  // Build date filter: search ±1 day around the meeting date, or last 30 days
+  // File creation can lag the meeting. Search broadly, then check the recording
+  // day using the caller's offset, independently of the server's time zone.
   let dateFilter = '';
+  let dayStart: number | undefined;
   if (meetingDate) {
-    const date = new Date(meetingDate);
-    const dayBefore = new Date(date);
-    dayBefore.setDate(dayBefore.getDate() - 1);
-    const dayAfter = new Date(date);
-    dayAfter.setDate(dayAfter.getDate() + 1);
+    const offset = /(?:Z|[+-]\d\d:\d\d)$/.exec(meetingDate)?.[0] ?? 'Z';
+    dayStart = Date.parse(meetingDate.slice(0, 10) + 'T00:00:00' + offset);
+    const meetingTime = meetingDate.length === 10 ? dayStart
+      : Date.parse(meetingDate.endsWith(offset) ? meetingDate : meetingDate + 'Z');
+    const dayBefore = new Date(meetingTime - DAY_MS);
+    const dayAfter = new Date(meetingTime + DAY_MS);
     dateFilter = ` AND FileCreatedTime gt ${dayBefore.toISOString()} AND FileCreatedTime lt ${dayAfter.toISOString()}`;
   }
 
   const filter = `ItemProperties/Default/MeetingThreadId eq '${threadId}'${dateFilter}`;
   const url = `${WORKING_SET_FILES_URL}?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent('FileCreatedTime desc')}&$select=${encodeURIComponent(WORKING_SET_SELECT)}`;
 
-  const response = await httpRequest<Record<string, unknown>>(
+  const response = await httpRequest<{ value?: Recording[] }>(
     url,
     {
       method: 'GET',
@@ -113,10 +145,17 @@ export async function getTranscriptContent(
     return response;
   }
 
-  const data = response.value.data;
-  const items = data.value as Array<Record<string, unknown>> | undefined;
-
-  if (!items || items.length === 0) {
+  const item = response.value.data.value?.find(candidate => {
+    const props = candidate.ItemProperties?.Default;
+    return matchesDay(props?.RecordingStartDateTime, dayStart);
+  });
+  if (!item) {
+    // Recording ends and chat links may be posted on a different day.
+    if (dayStart !== undefined) {
+      return err(createError(ErrorCode.NOT_FOUND,
+        'No indexed recording with a verified start on the requested day. Chat links only identify the posting time.',
+        { suggestions: ['Omit meetingDate only if you want the latest transcript for this thread'] }));
+    }
     // WorkingSetFiles only indexes recordings in the user's own working set; a recording
     // stored in another organiser's OneDrive is reachable via the meeting chat instead.
     const fromChat = await getTranscriptFromMeetingChat(threadId);
@@ -132,12 +171,10 @@ export async function getTranscriptContent(
     ));
   }
 
-  const item = items[0];
-  const props = (item.ItemProperties as Record<string, unknown>)?.Default as Record<string, unknown> | undefined;
-  const viz = item.Visualization as Record<string, unknown> | undefined;
+  const props = item.ItemProperties?.Default;
 
   // Extract TranscriptJson
-  const transcriptJsonStr = props?.TranscriptJson as string | undefined;
+  const transcriptJsonStr = props?.TranscriptJson;
   if (!transcriptJsonStr) {
     return err(createError(
       ErrorCode.NOT_FOUND,
@@ -150,10 +187,10 @@ export async function getTranscriptContent(
   let transcriptData: { entries?: Array<Record<string, unknown>> };
   try {
     transcriptData = JSON.parse(transcriptJsonStr);
-  } catch (parseError) {
+  } catch {
     return err(createError(
       ErrorCode.UNKNOWN,
-      `Failed to parse transcript data: ${parseError instanceof Error ? parseError.message : 'unknown error'}`,
+      'Failed to parse transcript data.',
     ));
   }
 
@@ -175,16 +212,16 @@ export async function getTranscriptContent(
   }));
 
   return ok(buildTranscriptResult(threadId, entries, {
-    meetingTitle: viz?.Title as string | undefined,
-    recordingStartTime: props?.RecordingStartDateTime as string | undefined,
-    recordingEndTime: props?.RecordingEndDateTime as string | undefined,
+    meetingTitle: item.Visualization?.Title,
+    recordingStartTime: props?.RecordingStartDateTime,
+    recordingEndTime: props?.RecordingEndDateTime,
   }));
 }
 
 function buildTranscriptResult(
   threadId: string,
   entries: TranscriptEntry[],
-  meta: Pick<TranscriptResult, 'meetingTitle' | 'recordingStartTime' | 'recordingEndTime'>
+  meta: Pick<TranscriptResult, 'meetingTitle' | 'recordingStartTime' | 'recordingEndTime' | 'recordingMessageTime'>
 ): TranscriptResult {
   return {
     ...meta,
@@ -229,6 +266,6 @@ async function getTranscriptFromMeetingChat(threadId: string): Promise<Result<Tr
 
   return ok(buildTranscriptResult(threadId, entries, {
     meetingTitle: recording.content.replace(/\s*Play$/, '') || undefined,
-    recordingEndTime: recording.timestamp,
+    recordingMessageTime: chatPostTime(recording),
   }));
 }

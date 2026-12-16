@@ -41,20 +41,22 @@ export interface CsaAuthInfo {
 
 /**
  * Requires a valid Substrate token, refreshing first if it is expired or
- * within the refresh threshold. A failed refresh still returns a token that
- * has not yet expired.
+ * within the refresh threshold. A transient failure can still use a live
+ * credential. An account conflict must stop the operation.
  */
 export async function requireSubstrateTokenAsync(): Promise<Result<string, McpError>> {
   const substrate = extractSubstrateToken();
-  if (!substrate || substrate.expiry.getTime() - Date.now() < TOKEN_REFRESH_THRESHOLD_MS) {
-    await refreshTokensViaBrowser();
+  if (substrate && substrate.expiry.getTime() - Date.now() >= TOKEN_REFRESH_THRESHOLD_MS) {
+    return ok(substrate.token);
   }
 
+  const result = await refreshTokensViaBrowser();
+  if (!result.ok && result.error.code === ErrorCode.AUTH_INTERACTION_REQUIRED) return result;
   const token = getValidSubstrateToken();
   if (!token) {
     return err(createError(
       ErrorCode.AUTH_EXPIRED,
-      'ACTION REQUIRED: Teams token expired and automatic refresh failed. You MUST call teams_login to re-authenticate before retrying.',
+      'Teams token expired and automatic refresh failed.',
     ));
   }
   return ok(token);
@@ -90,6 +92,7 @@ function onDemandTokenGuard(
         }).finally(() => { pending = undefined; });
       }
       const result = await pending;
+      if (!result.ok && result.error.code === ErrorCode.AUTH_INTERACTION_REQUIRED) return result;
       if (!result.ok && current && current.expiry.getTime() > Date.now()) return ok(current.token);
       return result;
     },
@@ -122,7 +125,7 @@ export function requireGraphTokenAsync(): Promise<Result<string, McpError>> {
 export function requireMessageAuth(): Result<MessageAuthInfo, McpError> {
   const auth = extractMessageAuth();
   if (!auth) {
-    return err(createError(ErrorCode.AUTH_REQUIRED, 'ACTION REQUIRED: No valid Teams authentication. You MUST call teams_login to authenticate before retrying.'));
+    return err(createError(ErrorCode.AUTH_REQUIRED, 'No valid Teams authentication.'));
   }
   return ok(auth);
 }
@@ -136,7 +139,7 @@ export function requireCsaAuth(): Result<CsaAuthInfo, McpError> {
   const csaToken = extractCsaToken();
 
   if (!auth?.skypeToken || !csaToken) {
-    return err(createError(ErrorCode.AUTH_REQUIRED, 'ACTION REQUIRED: No valid authentication for favourites. You MUST call teams_login to authenticate before retrying.'));
+    return err(createError(ErrorCode.AUTH_REQUIRED, 'No valid authentication for favourites.'));
   }
 
   return ok({ auth, csaToken });
@@ -159,8 +162,7 @@ export function requireSkypeSpacesAuth(): Result<SkypeSpacesAuthInfo, McpError> 
   if (!auth?.skypeToken || !spacesToken) {
     return err(createError(
       ErrorCode.AUTH_REQUIRED,
-      'API access requires authentication. Please run teams_login.',
-      { suggestions: ['Call teams_login to authenticate'] }
+      'API access requires authentication.'
     ));
   }
 
@@ -190,8 +192,7 @@ export function requireSkypeSpacesAuthWithConfig(): Result<SkypeSpacesAuthWithCo
   if (!regionConfig) {
     return err(createError(
       ErrorCode.AUTH_REQUIRED,
-      'Could not determine region. Please run teams_login to authenticate.',
-      { suggestions: ['Call teams_login to authenticate'] }
+      'Could not determine the Teams region.'
     ));
   }
   return ok({ ...authResult.value, regionConfig });

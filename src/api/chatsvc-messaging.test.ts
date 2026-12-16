@@ -431,3 +431,41 @@ describe('thread history cursor', () => {
     expect(cursorFromBackwardLink('https://x/messages?view=a&pageSize=5')).toBeUndefined();
   });
 });
+
+it('keeps mention IDs aligned with visible names and treats replacement syntax literally', () => {
+  const { html, mentions } = parseContentWithMentionsAndLinks('@[A$&](8:orgid:abc) [docs](https://example.com) @[B](tag:xyz)');
+  expect(html).toContain('itemid="0">A$&amp;</span>');
+  expect(html).toContain('itemid="1">B</span>');
+  expect(mentions.map(m => m.mri)).toEqual(['8:orgid:abc', 'tag:xyz']);
+});
+
+it('does not send notifications for mentions in inline or fenced code', () => {
+  const { mentions } = parseContentWithMentionsAndLinks('`@[A](tag:a)`\n\n```\n@[B](tag:b)\n```');
+  expect(mentions).toEqual([]);
+});
+
+it('restricts caller HTML to formatting and safe links', () => {
+  const raw = '<p style="display:none"><b>hello</b><a href="file:///test" onclick="test">label</a></p>';
+  const { content } = resolveMessageContent(raw, 'html');
+  expect(content).toBe('<p><b>hello</b><a>label</a></p>');
+});
+
+it('renders URLs as attribute data without interpreting character references', () => {
+  const { html } = parseContentWithMentionsAndLinks('[docs](https://example.org/?a&b)');
+  expect(html).toContain('href="https://example.org/?a&amp;b"');
+});
+
+describe('scheduled calendar date validation', () => {
+  const now = Date.parse('2026-01-01T00:00:00Z');
+  it.each(['2099-02-29T10:00:00Z', '2099-04-31T10:00:00Z', '2100-02-29T10:00:00+02:00', '2099-02-30 10:00'])('rejects a nonexistent day: %s', value => {
+    expect(parseScheduleTime(value, now)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+  });
+  it.each([
+    ['2096-02-29T10:00:00Z', '2096-02-29T10:00:00.000Z'],
+    ['2096-02-29T00:30:00+02:00', '2096-02-28T22:30:00.000Z'],
+    ['2096-02-29T23:30:00-0200', '2096-03-01T01:30:00.000Z'],
+    ['2096-02-29 10:00', '2096-02-29T10:00:00.000Z'],
+  ])('preserves valid leap day and timezone semantics: %s', (value, iso) => {
+    expect(parseScheduleTime(value, now)).toMatchObject({ ok: true, value: { iso } });
+  });
+});

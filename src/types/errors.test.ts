@@ -16,7 +16,8 @@ describe('createError', () => {
     expect(error.code).toBe(ErrorCode.AUTH_REQUIRED);
     expect(error.message).toBe('Not authenticated');
     expect(error.retryable).toBe(false);
-    expect(error.suggestions).toContain('IMMEDIATELY call teams_login with { "forceNew": true } to authenticate');
+    expect(error.suggestions.join(' ')).toContain('teams_login');
+    expect(error.suggestions.join(' ')).not.toContain('forceNew');
   });
 
   it('creates retryable error for RATE_LIMITED by default', () => {
@@ -69,8 +70,8 @@ describe('classifyHttpError', () => {
     expect(classifyHttpError(401)).toBe(ErrorCode.AUTH_EXPIRED);
   });
 
-  it('classifies 403 as AUTH_REQUIRED', () => {
-    expect(classifyHttpError(403)).toBe(ErrorCode.AUTH_REQUIRED);
+  it('classifies 403 as ACCESS_DENIED', () => {
+    expect(classifyHttpError(403)).toBe(ErrorCode.ACCESS_DENIED);
   });
 
   it('classifies 404 as NOT_FOUND', () => {

@@ -84,8 +84,7 @@ export async function getSharedFiles(
   if (!userId) {
     return err(createError(
       ErrorCode.AUTH_REQUIRED,
-      'Could not extract user ID from session. Please try logging in again.',
-      { suggestions: ['Call teams_login to re-authenticate'] }
+      'Could not extract user ID from session.'
     ));
   }
 
@@ -94,8 +93,7 @@ export async function getSharedFiles(
   if (!tenantId) {
     return err(createError(
       ErrorCode.AUTH_REQUIRED,
-      'Could not determine tenant ID. Please try logging in again.',
-      { suggestions: ['Call teams_login to re-authenticate'] }
+      'Could not determine tenant ID.'
     ));
   }
 

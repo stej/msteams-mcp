@@ -4,11 +4,12 @@
  * Handles calls to teams.microsoft.com/api/mt/part/{region}/v2.1/me/calendars endpoints.
  */
 
+import { invalidateAccessToken } from '../auth/token-extractor.js';
 import { httpRequest } from '../utils/http.js';
 import { CALENDAR_API, getTeamsHeaders } from '../utils/api-config.js';
 import { type Result, ok, err } from '../types/result.js';
 import { ErrorCode, createError } from '../types/errors.js';
-import { requireSkypeSpacesAuth, getRegionConfig } from '../utils/auth-guards.js';
+import { requireGraphTokenAsync, requireSkypeSpacesAuth, getRegionConfig } from '../utils/auth-guards.js';
 import {
   DEFAULT_MEETING_LIMIT,
   DEFAULT_MEETING_DAYS_AHEAD,
@@ -50,6 +51,8 @@ export interface Meeting {
   showAs: 'Free' | 'Busy' | 'Tentative' | 'OutOfOffice' | 'Unknown';
   /** Whether you're the organiser. */
   isOrganizer: boolean;
+  isAppointment: boolean;
+  isAllDayEvent: boolean;
   /** Event type (Single, Occurrence, Exception, SeriesMaster). */
   eventType: string;
 }
@@ -62,6 +65,7 @@ export interface CalendarViewOptions {
   endDate?: string;
   /** Maximum results to return. */
   limit?: number;
+  includeAppointmentsAndAllDay?: boolean;
 }
 
 /** Response from getting calendar view. */
@@ -132,6 +136,8 @@ function parseMeeting(raw: Record<string, unknown>): Meeting {
     myResponse,
     showAs,
     isOrganizer: raw.isOrganizer === true,
+    isAppointment: raw.isAppointment === true,
+    isAllDayEvent: raw.isAllDayEvent === true,
     eventType: (raw.eventType as string) || 'Single',
   };
 }
@@ -194,8 +200,7 @@ export async function getCalendarView(
   if (!regionConfig) {
     return err(createError(
       ErrorCode.AUTH_REQUIRED,
-      'Could not determine region. Please run teams_login to authenticate.',
-      { suggestions: ['Call teams_login to authenticate'] }
+      'Could not determine the Teams region.'
     ));
   }
 
@@ -216,8 +221,9 @@ export async function getCalendarView(
     '$count': 'true',
     '$skip': '0',
     '$orderby': 'startTime asc',
-    // Filter out appointments (blocks), all-day events, and cancelled meetings
-    '$filter': 'isAppointment eq false and isAllDayEvent eq false and isCancelled eq false',
+    '$filter': options.includeAppointmentsAndAllDay
+      ? 'isCancelled eq false'
+      : 'isAppointment eq false and isAllDayEvent eq false and isCancelled eq false',
     '$select': getSelectFields(),
   });
 
@@ -258,4 +264,43 @@ export async function getCalendarView(
     count: meetings.length,
     meetings,
   });
+}
+
+/** Create one event in the signed-in user's default calendar. */
+export async function createCalendarEvent(input: {
+  subject: string; start: string; end: string; transactionId: string;
+  body: string; attendees: string[]; showAs: string; isReminderOn: boolean;
+}): Promise<Result<{ id: string }>> {
+  const token = await requireGraphTokenAsync();
+  if (!token.ok) return token;
+
+  const isAllDay = input.start.length === 10;
+  const utc = (value: string) => ({
+    dateTime: isAllDay ? value + 'T00:00:00' : value.slice(0, -1),
+    timeZone: 'UTC',
+  });
+  const result = await httpRequest<{ id?: string }>('https://graph.microsoft.com/v1.0/me/events', {
+    method: 'POST',
+    maxRetries: 1,
+    headers: { Authorization: 'Bearer ' + token.value, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      subject: input.subject, transactionId: input.transactionId,
+      start: utc(input.start), end: utc(input.end), isAllDay,
+      showAs: input.showAs, isReminderOn: input.isReminderOn,
+      body: { contentType: 'text', content: input.body },
+      attendees: input.attendees.map(address => ({ emailAddress: { address }, type: 'required' })),
+    }),
+  });
+  if (!result.ok) {
+    // Avoid the server's Teams auto-login replay for Graph authentication failures.
+    const { code, message } = result.error;
+    if (code === ErrorCode.AUTH_EXPIRED) invalidateAccessToken(token.value);
+    const auth = code === ErrorCode.AUTH_REQUIRED || code === ErrorCode.AUTH_EXPIRED;
+    return err(createError(auth ? ErrorCode.AUTH_INTERACTION_REQUIRED : code, message, { retryable: false }));
+  }
+  const id = result.value.data?.id;
+  if (result.value.status !== 201 || typeof id !== 'string' || !id) {
+    return err(createError(ErrorCode.API_ERROR, 'Creation unconfirmed. Check the calendar before retrying.', { retryable: false }));
+  }
+  return ok({ id });
 }

@@ -176,3 +176,23 @@ it('rejects markRead before a readable handler runs', async () => {
     .toMatchObject({ success: false, error: { code: 'ACCESS_DENIED' } });
   expect(getTool('teams_get_thread')?.handler).not.toHaveBeenCalled();
 });
+
+describe('omitted MCP arguments', () => {
+  it('passes an empty object to a no-argument tool', async () => {
+    expect(await invokeTool('teams_get_meetings', undefined)).toMatchObject({ success: true });
+    expect(getTool('teams_get_meetings')?.handler).toHaveBeenCalledExactlyOnceWith({});
+  });
+  it('still rejects missing required inputs before a write handler', async () => {
+    vi.stubEnv('MSTEAMS_ACCESS_MODE', 'fullAccess');
+    expect(await invokeTool('teams_send_message', undefined)).toMatchObject({ success: false, error: { code: 'INVALID_INPUT' } });
+    expect(getTool('teams_send_message')?.handler).not.toHaveBeenCalled();
+  });
+  it('still enforces access mode before accepting omitted arguments', async () => {
+    expect(await invokeTool('teams_send_message', undefined)).toMatchObject({ success: false, error: { code: 'ACCESS_DENIED' } });
+    expect(getTool('teams_send_message')?.handler).not.toHaveBeenCalled();
+  });
+});
+it('keeps explicit null invalid for no-argument tools', async () => {
+  expect(await invokeTool('teams_get_meetings', null)).toMatchObject({ success: false, error: { code: 'INVALID_INPUT' } });
+  expect(getTool('teams_get_meetings')?.handler).not.toHaveBeenCalled();
+});

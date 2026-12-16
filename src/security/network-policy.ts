@@ -47,3 +47,8 @@ export function isTeamsCookieDomain(value: string | undefined): boolean {
   return TEAMS_HOSTS.includes(host) || host === 'asm.skype.com'
     || host === 'asyncgw.teams.microsoft.com' || host.endsWith('.asyncgw.teams.microsoft.com');
 }
+
+/** A decoded, opaque Teams ID must stay one path segment and one OData value. */
+export function isTeamsId(value: string): boolean {
+  return value !== '.' && value !== '..' && /^[a-zA-Z0-9:@._+=~-]+$/.test(value);
+}

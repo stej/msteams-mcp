@@ -4,6 +4,7 @@ import type { Page } from 'playwright';
 vi.mock('./context.js', () => ({ saveSessionState: vi.fn() }));
 vi.mock('../auth/token-extractor.js', () => ({ extractSubstrateToken: vi.fn() }));
 
+import { saveSessionState } from './context.js';
 import { ensureAuthenticated, getAuthStatus, isTeamsUrl } from './auth.js';
 
 /** A page on `url` with no Teams DOM markers and `tokenMinutes` left on MSAL. */
@@ -101,4 +102,17 @@ describe('ensureAuthenticated', () => {
     expect(messages).toContain('Authentication successful!');
     expect(tokenMinutes).toEqual([55]);
   });
+});
+
+it('does not save state before sign-in or accept tokens after leaving Teams', async () => {
+  vi.mocked(saveSessionState).mockClear();
+  const page = {
+    goto: async () => null,
+    waitForURL: async () => { throw new Error('timeout'); },
+    url: vi.fn().mockReturnValueOnce('https://teams.microsoft.com/').mockReturnValue('https://other.invalid/'),
+    evaluate: async () => 55,
+    waitForTimeout: async () => { throw new Error('stopped'); },
+  } as unknown as Page;
+  await expect(ensureAuthenticated(page, {} as never, () => {}, false, true)).rejects.toThrow();
+  expect(saveSessionState).not.toHaveBeenCalled();
 });

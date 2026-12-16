@@ -3,6 +3,7 @@
  */
 
 import { z } from 'zod';
+import { isTeamsId } from '../security/network-policy.js';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { RegisteredTool, ToolResult } from './index.js';
 import {
@@ -36,21 +37,21 @@ import { SELF_CHAT_ID, MAX_THREAD_LIMIT, DEFAULT_THREAD_LIMIT, MAX_WAIT_SECONDS,
 
 export const SendMessageInputSchema = z.object({
   content: z.string().min(1, 'Message content cannot be empty'),
-  conversationId: z.string().optional().default(SELF_CHAT_ID),
-  replyToMessageId: z.string().optional(),
+  conversationId: z.string().refine(isTeamsId).optional().default(SELF_CHAT_ID),
+  replyToMessageId: z.string().regex(/^\d+$/).optional(),
   contentType: z.enum(['auto', 'text', 'html', 'markdown']).optional(),
   subject: z.string().optional(),
   scheduleAt: z.string().optional(),
 });
 
 export const FavoriteInputSchema = z.object({
-  conversationId: z.string().min(1, 'Conversation ID cannot be empty'),
+  conversationId: z.string().refine(isTeamsId),
 });
 
 export const SaveMessageInputSchema = z.object({
-  conversationId: z.string().min(1, 'Conversation ID cannot be empty'),
-  messageId: z.string().min(1, 'Message ID cannot be empty'),
-  rootMessageId: z.string().optional(),
+  conversationId: z.string().refine(isTeamsId),
+  messageId: z.string().regex(/^\d+$/),
+  rootMessageId: z.string().regex(/^\d+$/).optional(),
 });
 
 export const GetChatInputSchema = z.object({
@@ -63,24 +64,24 @@ export const CreateGroupChatInputSchema = z.object({
 });
 
 export const EditMessageInputSchema = z.object({
-  conversationId: z.string().min(1, 'Conversation ID cannot be empty'),
-  messageId: z.string().min(1, 'Message ID cannot be empty'),
+  conversationId: z.string().refine(isTeamsId),
+  messageId: z.string().regex(/^\d+$/),
   content: z.string().min(1, 'Content cannot be empty'),
   contentType: z.enum(['auto', 'text', 'html', 'markdown']).optional(),
 });
 
 export const DeleteMessageInputSchema = z.object({
-  conversationId: z.string().min(1, 'Conversation ID cannot be empty'),
-  messageId: z.string().min(1, 'Message ID cannot be empty'),
+  conversationId: z.string().refine(isTeamsId),
+  messageId: z.string().regex(/^\d+$/),
 });
 
 export const GetUnreadInputSchema = z.object({
-  conversationId: z.string().min(1).optional(),
+  conversationId: z.string().refine(isTeamsId).optional(),
 });
 
 export const MarkAsReadInputSchema = z.object({
-  conversationId: z.string().min(1, 'Conversation ID cannot be empty'),
-  messageId: z.string().min(1, 'Message ID cannot be empty'),
+  conversationId: z.string().refine(isTeamsId),
+  messageId: z.string().regex(/^\d+$/),
 });
 
 export const GetActivityInputSchema = z.object({
@@ -93,14 +94,14 @@ export const SearchEmojiInputSchema = z.object({
 });
 
 export const AddReactionInputSchema = z.object({
-  conversationId: z.string().min(1, 'Conversation ID cannot be empty'),
-  messageId: z.string().min(1, 'Message ID cannot be empty'),
+  conversationId: z.string().refine(isTeamsId),
+  messageId: z.string().regex(/^\d+$/),
   emoji: z.string().min(1, 'Emoji key cannot be empty'),
 });
 
 export const RemoveReactionInputSchema = z.object({
-  conversationId: z.string().min(1, 'Conversation ID cannot be empty'),
-  messageId: z.string().min(1, 'Message ID cannot be empty'),
+  conversationId: z.string().refine(isTeamsId),
+  messageId: z.string().regex(/^\d+$/),
   emoji: z.string().min(1, 'Emoji key cannot be empty'),
 });
 
@@ -113,8 +114,8 @@ export const GetFollowedThreadsInputSchema = z.object({
 });
 
 export const GetMessageInputSchema = z.object({
-  conversationId: z.string().min(1, 'Conversation ID cannot be empty'),
-  messageId: z.string().min(1, 'Message ID cannot be empty'),
+  conversationId: z.string().refine(isTeamsId),
+  messageId: z.string().regex(/^\d+$/),
 });
 
 export const ListChatsInputSchema = z.object({
@@ -122,7 +123,7 @@ export const ListChatsInputSchema = z.object({
 });
 
 export const WaitForReplyInputSchema = z.object({
-  conversationId: z.string().min(1).optional(),
+  conversationId: z.string().refine(isTeamsId).optional(),
   fromUrl: z.string().min(1).optional(),
   after: z.string().optional(),
   maxWaitSeconds: z.number().min(1).max(MAX_WAIT_SECONDS).optional(),
@@ -138,7 +139,7 @@ export const WaitForReplyInputSchema = z.object({
 
 const sendMessageToolDefinition: Tool = {
   name: 'teams_send_message',
-  description: 'Send a message to a Teams conversation. Use markdown for formatting (not HTML): **bold**, *italic*, ~~strikethrough~~, `code`, ```code blocks```, lists, newlines, and tables. Tables use standard markdown table syntax:\n| Item | Price |\n|------|-------|\n| Apple | $1.00 |\n(with a header row, a |---|---| separator row, then data rows — they render as a real table in Teams). Supports @mentions: people with @[Name](mri) (MRI from teams_search_people) and channel tags with @[TagName](tag:tagId) (IDs from teams_get_tags). Markdown links [text](url) support http(s) and mailto. Defaults to self-notes (48:notes). For channel thread replies, provide replyToMessageId. For a new channel thread with a title, provide subject. To schedule for later, provide scheduleAt (ISO 8601). Set contentType to "text" to send content verbatim without markdown interpretation.',
+  description: 'Send a message to a Teams conversation. Use markdown for formatting (not HTML): **bold**, *italic*, ~~strikethrough~~, `code`, ```code blocks```, lists, newlines, and tables. Tables use standard markdown table syntax:\n| Item | Price |\n|------|-------|\n| Apple | $1.00 |\n(with a header row, a |---|---| separator row, then data rows — they render as a real table in Teams). Supports @mentions: people with @[Name](mri) (MRI from teams_search_people) and channel tags with @[TagName](tag:tagId) (IDs from teams_get_tags). Markdown links [text](url) support http(s) and mailto. Defaults to self-notes (48:notes). For channel thread replies, provide replyToMessageId. For a new channel thread with a title, provide subject (cannot be combined with scheduleAt). To schedule for later, provide scheduleAt (ISO 8601). Set contentType to "text" to send content verbatim without markdown interpretation.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -157,7 +158,7 @@ const sendMessageToolDefinition: Tool = {
       contentType: {
         type: 'string',
         enum: ['auto', 'text', 'html', 'markdown'],
-        description: 'How to interpret content. "markdown" (default): convert markdown + @mentions + links. "text": send verbatim with no interpretation (use for content with literal * _ ` that should not be formatted). "html": caller-supplied Teams HTML. "auto": convert only when markdown/mention syntax is present.',
+        description: 'How to interpret content. "markdown" (default): convert markdown + @mentions + links. "text": send verbatim with no interpretation (use for content with literal * _ ` that should not be formatted). "html": filtered Teams HTML (formatting and safe links only). "auto": convert only when markdown/mention syntax is present.',
       },
       subject: {
         type: 'string',
@@ -165,7 +166,7 @@ const sendMessageToolDefinition: Tool = {
       },
       scheduleAt: {
         type: 'string',
-        description: 'Schedule the message for future delivery. ISO 8601 (e.g. "2026-04-11T09:00:00Z"); a timezone-less value is treated as UTC. Cannot be combined with @mentions or replyToMessageId.',
+        description: 'Schedule the message for future delivery. ISO 8601 (e.g. "2026-04-11T09:00:00Z"); a timezone-less value is treated as UTC. Cannot be combined with @mentions, subject or replyToMessageId.',
       },
     },
     required: ['content'],
@@ -314,7 +315,7 @@ const editMessageToolDefinition: Tool = {
       contentType: {
         type: 'string',
         enum: ['auto', 'text', 'html', 'markdown'],
-        description: 'How to interpret content (default "markdown"). "text" sends verbatim without markdown interpretation; "html" is caller-supplied Teams HTML; "auto" converts only when markdown/mention syntax is present.',
+        description: 'How to interpret content (default "markdown"). "text" sends verbatim without markdown interpretation; "html" is filtered Teams HTML (formatting and safe links only); "auto" converts only when markdown/mention syntax is present.',
       },
     },
     required: ['conversationId', 'messageId', 'content'],
@@ -1089,7 +1090,7 @@ async function handleWaitForReply(
         success: false,
         error: createError(
           ErrorCode.INVALID_INPUT,
-          `Could not parse a Teams message deep link from fromUrl: "${input.fromUrl}".`
+          'Expected a Teams HTTPS link to /l/message/ in fromUrl.'
         ),
       };
     }

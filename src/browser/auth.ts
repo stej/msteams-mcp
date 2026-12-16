@@ -9,7 +9,6 @@ import {
   OVERLAY_STEP_PAUSE_MS,
   OVERLAY_COMPLETE_PAUSE_MS,
 } from '../constants.js';
-import { extractSubstrateToken } from '../auth/token-extractor.js';
 import * as logger from '../utils/logger.js';
 import { isTeamsUrl as isTrustedTeamsUrl } from '../security/network-policy.js';
 
@@ -328,11 +327,8 @@ async function waitForManualLogin(
       // Wait for MSAL to store tokens in localStorage before saving session.
       // After a fresh interactive login, Teams UI can appear before token
       // acquisition completes — polling ensures tokens are captured.
-      const tokensReady = await waitForTokenRefresh(page, context, onProgress);
-      if (!tokensReady) {
-        // Tokens didn't appear within timeout — save whatever state we have
-        log('Saving session state...');
-        await saveSessionState(context);
+      if (!await waitForTokenRefresh(page, context, onProgress)) {
+        throw new Error('MSAL token refresh timed out');
       }
       log('Session state saved.');
 
@@ -374,7 +370,8 @@ const TOKEN_REFRESH_POLL_INTERVAL_MS = 1000;
  */
 async function checkBrowserTokenExpiry(page: Page): Promise<number> {
   try {
-    return await page.evaluate(() => {
+    if (!isTeamsUrl(page.url())) return -1;
+    const minutes = await page.evaluate(() => {
       const now = Date.now();
       let bestExpiry = -1;
 
@@ -409,6 +406,7 @@ async function checkBrowserTokenExpiry(page: Page): Promise<number> {
 
       return bestExpiry;
     });
+    return isTeamsUrl(page.url()) ? minutes : -1;
   } catch {
     return -1;
   }
@@ -479,19 +477,13 @@ export async function ensureAuthenticated(
   const status = await navigateToTeams(page);
 
   if (status.isAuthenticated) {
-    log('Teams loaded — saving session state.');
-    await saveSessionState(context);
-    
-    // Check if the saved tokens are actually valid
-    // Browser session cookies can outlive MSAL tokens (cookies last days, tokens ~1 hour)
-    const token = extractSubstrateToken();
-    const tokenValid = token && token.expiry.getTime() > Date.now();
-    
-    if (tokenValid) {
+    if (await checkBrowserTokenExpiry(page) > 0) {
+      log('Saving session state...');
+      await saveSessionState(context);
       log('Session state saved.');
       return;
     }
-    
+
     // Tokens are expired - in headless mode, wait for MSAL to refresh them
     // Teams JS will silently acquire new tokens using the session cookies
     if (headless) {

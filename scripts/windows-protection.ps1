@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Protect', 'Unprotect', 'SecureDirectory', 'AssertLocalPath')]
+    [ValidateSet('Protect', 'Unprotect', 'SecureDirectory', 'AssertLocalPath', 'CommitCredential')]
     [string] $Operation
 )
 
@@ -25,6 +25,10 @@ try {
     }
 
     $path = [Text.Encoding]::UTF8.GetString($inputBytes)
+    if ($Operation -eq 'CommitCredential') {
+        $request = ConvertFrom-Json -InputObject $path
+        $path = $request.path
+    }
     if ($path -notmatch '^[A-Za-z]:\\' -or $path.Substring(2) -match ':') {
         throw 'A local drive path is required.'
     }
@@ -59,6 +63,56 @@ public static class LocalDrive {
         if (($attributes -band 0x400) -ne 0) {
             throw 'Reparse points are not allowed.'
         }
+    }
+
+    if ($Operation -eq 'CommitCredential') {
+        $name = [IO.Path]::GetFileName($fullPath)
+        if ($name -notin 'session-state.json', 'token-cache.json') {
+            throw 'Unexpected credential path.'
+        }
+
+        # Coordinate CLI and MCP writers. A process exit releases the mutex.
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $mutex = [Threading.Mutex]::new($false, "Global\msteams-mcp-$sid")
+        $owned = $false
+        try {
+            try { $owned = $mutex.WaitOne(5000) }
+            catch [Threading.AbandonedMutexException] { $owned = $true }
+            if (-not $owned) { throw 'Credential storage is busy.' }
+
+            if ($null -eq $request.encrypted) {
+                [IO.File]::Delete($fullPath)
+                return
+            }
+            if ($name -eq 'session-state.json') {
+                $current = $null
+                if ([IO.File]::Exists($fullPath)) {
+                    $bytes = [IO.File]::ReadAllBytes($fullPath)
+                    $current = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+                }
+                if ($current -ne $request.expected) { throw 'Session has changed.' }
+            }
+
+            # Exclusive creation and same-directory replacement avoid truncating
+            # hard links or exposing a partial encrypted file to readers.
+            $temporary = [IO.Path]::Combine([IO.Path]::GetDirectoryName($fullPath), [IO.Path]::GetRandomFileName())
+            $stream = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try {
+                try {
+                    $data = [Text.Encoding]::UTF8.GetBytes($request.encrypted)
+                    $stream.Write($data, 0, $data.Length)
+                    $stream.Flush($true)
+                }
+                finally { $stream.Dispose() }
+                [IO.File]::Move($temporary, $fullPath, $true)
+            }
+            finally { [IO.File]::Delete($temporary) }
+        }
+        finally {
+            if ($owned) { $mutex.ReleaseMutex() }
+            $mutex.Dispose()
+        }
+        return
     }
 
     if ($Operation -eq 'SecureDirectory') {

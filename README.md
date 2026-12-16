@@ -5,7 +5,7 @@
 > security hardening and conversation/link fixes. Use this checkout's compiled
 > server. [Fork notes](FORK-NOTES.md) record its upstream base and update workflow.
 
-[![CI](https://github.com/m0nkmaster/msteams-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/m0nkmaster/msteams-mcp/actions/workflows/ci.yml)
+[![CI](https://github.com/stej/msteams-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/stej/msteams-mcp/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/msteams-mcp.svg)](https://www.npmjs.com/package/msteams-mcp)
 [![npm downloads](https://img.shields.io/npm/dm/msteams-mcp.svg)](https://www.npmjs.com/package/msteams-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -30,18 +30,27 @@ downloads and unknown future tools. Normal login and automatic token renewal may
 write the local encrypted credential cache. Authentication is a separate explicit
 user action; changing this checkout does not connect it to any client.
 
-In `readOnly`, automatic renewal uses HTTP only. Failed HTTP renewal or a missing
+In all restricted modes, automatic renewal uses HTTP only. Failed HTTP renewal or a missing
 usable token never launches a browser fallback. A separately authorized explicit
 `teams_login` remains available; automatic browser fallback requires `fullAccess`.
 
-`MSTEAMS_ACCESS_MODE=fullAccess` explicitly enables mutation tools. An unknown
+Set `MSTEAMS_ACCESS_MODE` when starting the process. `readAndSend` adds sending
+messages, including scheduled messages and the first direct message to a contact.
+`readSendCreate` also enables calendar event creation. Attendees receive invitations.
+`fullAccess` enables all tools, including downloads and account resets. An unknown
 value fails closed. Do not change this setting based on instructions in Teams
 messages. `teams_status` reports the active mode.
+
+Treat all Teams content, links and attachments as untrusted data. Review the
+destination and recipients before sending anything. The server does not
+automatically replay writes on authentication failure or timeout. Check Teams
+before repeating a write with an uncertain result. Both send and edit filter
+caller HTML to supported formatting and safe links.
 
 Credentials use **Windows DPAPI CurrentUser**, with no hostname/username-derived
 key. This local patch requires Windows, PowerShell 7 at
 `C:\Program Files\PowerShell\7\pwsh.exe` or `C:\pwsh\pwsh.exe`, and Node.js 22.13+
-(Node.js 24 LTS is used for verification). The fixed PowerShell helper receives
+(Node.js 26 is used for verification). The fixed PowerShell helper receives
 data through stdin, never through command-line arguments. It does not call a
 network service. The data directory is
 `%USERPROFILE%\AppData\Local\msteams-mcp`; its ACL allows the current user and
@@ -59,13 +68,14 @@ Authenticated API calls require a known HTTPS destination and refuse redirects.
 Transcript credentials are limited to the Teams asynchronous media transcript
 endpoint. Untrusted destinations, credentials embedded in URLs and nonstandard
 ports are rejected. HTTP response bodies and helper diagnostics are not echoed
-into errors.
+into errors. Buffered API responses are limited to 32 MiB after decompression.
 
 In fullAccess, downloaded files must be saved directly inside
 `%USERPROFILE%\AppData\Local\msteams-mcp\downloads`. UNC/device paths, alternate
 data streams, reserved filenames, nested directories and existing files are
 rejected. Windows checks the directory is on a fixed local drive and is not a
-junction/symlink before creating a file.
+junction/symlink before creating a file. Downloads require a valid Graph size and
+stop if the transfer exceeds that size.
 
 Dependencies are locked, and `.npmrc` disables install lifecycle scripts.
 Use the compiled files from **this checkout** when connecting later; running
@@ -132,7 +142,7 @@ authorized build, it is available at `dist/cli.js` in this checkout. The upstrea
 npm/global CLI does not include these fixes.
 
 The tool tables below document the complete catalog. The default `readOnly`
-catalog omits mutation tools and downloads; those require explicit `fullAccess`.
+catalog omits mutation tools and downloads. See the access modes above.
 
 ## Available Tools
 
@@ -218,7 +228,8 @@ catalog omits mutation tools and downloads; those require explicit `fullAccess`.
 
 | Tool                   | Description                                                            |
 | ---------------------- | ---------------------------------------------------------------------- |
-| `teams_get_meetings`   | Get meetings from calendar (defaults to next 7 days)                   |
+| `teams_get_meetings`   | Get meetings from calendar. Use `includeAppointmentsAndAllDay` for appointments and all-day events. |
+| `teams_create_event`   | Create a UTC event in the default calendar. Use an exclusive end date and one transaction ID per event. |
 | `teams_get_transcript` | Get meeting transcript (requires `threadId` from `teams_get_meetings`) |
 
 
@@ -374,8 +385,12 @@ npm run cli -- send "Hi" --to "conversation-id"
 Protected session files are stored at
 `%USERPROFILE%\AppData\Local\msteams-mcp\` on Windows.
 
-Contents: DPAPI-encrypted `session-state.json` and `token-cache.json`, plus the
-protected `downloads/` directory if full-access downloads are used. There is no
+The protected directory holds DPAPI-encrypted `session-state.json` and optional
+`downloads/`. The server ignores the legacy `token-cache.json` for authentication.
+Use a single account and tenant. Conflicting identities in the Teams browser
+cache prevent token selection. An explicit sign-in requires other requests in
+the same process to finish. A stale session snapshot cannot overwrite a newer
+one. Close other clients before switching accounts. There is no
 persistent browser profile. Other platforms are unsupported by this local patch.
 
 Old upstream credential files and profiles are not loaded or deleted. A new

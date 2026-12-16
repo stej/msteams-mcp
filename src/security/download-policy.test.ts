@@ -24,6 +24,7 @@ describe('local download boundary', () => {
     'C:\\msteams-security-fixture\\downloads\\report.txt:payload',
     'C:\\msteams-security-fixture\\downloads\\NUL.txt',
     'C:\\msteams-security-fixture\\downloads\\report.txt.',
+    ...['COM¹.txt', 'LPT²', 'CONIN$', 'CONOUT$.log', 'nul .txt', 'COM³'].map(name => join(DOWNLOAD_DIR, name)),
     'relative.txt',
   ])('rejects network, device, traversal and special paths without opening them: %s', value => {
     expect(() => resolveDownloadPath(value)).toThrow();

@@ -11,12 +11,14 @@ import {
 } from '../types/errors.js';
 import { type Result, ok, err } from '../types/result.js';
 import { isAllowedApiUrl } from '../security/network-policy.js';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { requestSignal, withRequestCancellation, cancellationError } from './request-signal.js';
 
 /** Options for HTTP requests. */
 export interface HttpOptions extends Omit<RequestInit, 'signal'> {
   /** Timeout in milliseconds (default: 30000). */
   timeoutMs?: number;
-  /** Maximum retry attempts (default: 3). */
+  /** Maximum attempts (default: 3 for reads, 1 otherwise). */
   maxRetries?: number;
   /** Base delay for exponential backoff in ms (default: 1000). */
   retryBaseDelayMs?: number;
@@ -43,7 +45,7 @@ export async function httpRequest<T = unknown>(
 ): Promise<Result<HttpResponse<T>>> {
   const {
     timeoutMs = 30000,
-    maxRetries = 3,
+    maxRetries = ['GET', 'HEAD'].includes(options.method?.toUpperCase() ?? 'GET') ? 3 : 1,
     retryBaseDelayMs = 1000,
     retryMaxDelayMs = 10000,
     ...fetchOptions
@@ -63,11 +65,14 @@ export async function httpRequest<T = unknown>(
     ));
   }
 
+  const signal = requestSignal.getStore();
   let lastError: McpError | null = null;
 
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    if (signal?.aborted) return err(cancellationError());
     try {
       const result = await fetchWithTimeout<T>(url, fetchOptions, timeoutMs);
+      if (signal?.aborted) return err(cancellationError());
       
       if (result.ok) {
         return result;
@@ -78,6 +83,7 @@ export async function httpRequest<T = unknown>(
       // Handle rate limiting
       if (result.error.code === ErrorCode.RATE_LIMITED && result.error.retryAfterMs) {
         rateLimitedUntil = Date.now() + result.error.retryAfterMs;
+        return result;
       }
 
       // Don't retry non-retryable errors
@@ -97,9 +103,10 @@ export async function httpRequest<T = unknown>(
       );
       const delay = baseDelay * (0.5 + Math.random() * 0.5);
       
-      await sleep(delay);
+      await sleep(delay, undefined, { signal });
       
     } catch {
+      if (signal?.aborted) return err(cancellationError());
       // Unexpected errors
       lastError = createError(
         ErrorCode.UNKNOWN,
@@ -116,6 +123,31 @@ export async function httpRequest<T = unknown>(
   return err(lastError ?? createError(ErrorCode.UNKNOWN, 'Request failed'));
 }
 
+/** Bound decompressed API responses. File downloads use their own streaming path. */
+export async function readApiText(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return '';
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = '';
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return text + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > 32 * 1024 * 1024) {
+        await reader.cancel().catch(() => {});
+        throw new ResponseTooLarge();
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+class ResponseTooLarge extends Error {}
+
 /**
  * Makes a single fetch request with timeout.
  */
@@ -131,18 +163,16 @@ async function fetchWithTimeout<T>(
     const response = await fetch(url, {
       ...options,
       redirect: 'error',
-      signal: controller.signal,
+      signal: withRequestCancellation(controller.signal),
     });
-
-    clearTimeout(timeoutId);
 
     // Handle error responses
     if (!response.ok) {
       const retryAfterMs = extractRetryAfter(response.headers);
-      const errorText = await response.text().catch(() => '');
+      await response.body?.cancel().catch(() => {});
       
       return err(createError(
-        classifyHttpError(response.status, errorText),
+        classifyHttpError(response.status),
         `HTTP ${response.status}`,
         { retryAfterMs }
       ));
@@ -153,10 +183,10 @@ async function fetchWithTimeout<T>(
     let data: T;
     
     if (contentType.includes('application/json')) {
-      const text = await response.text();
+      const text = await readApiText(response);
       data = text ? JSON.parse(text) as T : {} as T;
     } else {
-      data = await response.text() as unknown as T;
+      data = await readApiText(response) as unknown as T;
     }
 
     return ok({
@@ -166,8 +196,11 @@ async function fetchWithTimeout<T>(
     });
 
   } catch (error) {
-    clearTimeout(timeoutId);
-
+    if (error instanceof ResponseTooLarge) {
+      return err(createError(ErrorCode.API_ERROR, 'API response exceeds 32 MiB.', {
+        retryable: false, suggestions: ['Request fewer items or a smaller time range'],
+      }));
+    }
     if (error instanceof Error) {
       if (error.name === 'AbortError') {
         return err(createError(
@@ -193,14 +226,9 @@ async function fetchWithTimeout<T>(
       'HTTP request failed.',
       { retryable: false }
     ));
+  } finally {
+    clearTimeout(timeoutId);
   }
-}
-
-/**
- * Sleep for a specified duration.
- */
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 /**

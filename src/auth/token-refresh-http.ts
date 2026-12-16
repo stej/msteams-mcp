@@ -32,6 +32,7 @@ import {
 import { decodeJwtPayload } from './token-extractor.js';
 import { ErrorCode, createError } from '../types/errors.js';
 import { type Result, ok, err } from '../types/result.js';
+import { readApiText } from '../utils/http.js';
 import * as log from '../utils/logger.js';
 
 // ============================================================================
@@ -176,8 +177,7 @@ const REFRESH_TIMEOUT_MS = 10000;
  * Extracts MSAL cache info (refresh token, client ID, tenant ID) from session state.
  * On failure returns a diagnostic string describing what was missing.
  */
-function extractMsalCacheInfo(state: SessionState): { cacheInfo: MsalCacheInfo; refreshTokenEntry: MsalRefreshToken } | { missing: string } {
-  const localStorage = getTeamsOrigin(state)?.localStorage ?? [];
+function extractMsalCacheInfo(localStorage: LocalStorage): { cacheInfo: MsalCacheInfo; refreshTokenEntry: MsalRefreshToken } | { missing: string } {
   let refreshToken: MsalRefreshToken | null = null;
   let refreshTokenKey: string | null = null;
   let tenantId: string | null = null;
@@ -260,7 +260,7 @@ async function refreshAccessToken(
     });
 
     if (!response.ok) {
-      const errorText = await response.text().catch(() => '');
+      const errorText = await readApiText(response).catch(() => '');
       let errorDetail = `HTTP ${response.status}`;
 
       // Parse Azure AD error response for better diagnostics
@@ -303,7 +303,12 @@ async function refreshAccessToken(
       ));
     }
 
-    const data = await response.json() as TokenResponse;
+    const data = JSON.parse(await readApiText(response)) as TokenResponse;
+    if (typeof data?.access_token !== 'string' || !data.access_token ||
+        !Number.isFinite(data.expires_in) || data.expires_in <= 0 ||
+        typeof data.scope !== 'string' || (data.refresh_token !== undefined && typeof data.refresh_token !== 'string')) {
+      return err(createError(ErrorCode.API_ERROR, 'Invalid token response.', { retryable: false }));
+    }
     return ok(data);
 
   } catch (error) {
@@ -356,7 +361,7 @@ async function exchangeSkypeToken(
       ));
     }
 
-    const data = await response.json() as AuthsvcResponse;
+    const data = JSON.parse(await readApiText(response)) as AuthsvcResponse;
     const skypeToken = data.tokens?.skypeToken;
     const expiresIn = data.tokens?.expiresIn;
 
@@ -518,24 +523,27 @@ export async function refreshTokensViaHttp(resource: 'core' | OnDemandResource =
     log.warn('token-refresh-http', 'No session state file found');
     return err(createError(
       ErrorCode.AUTH_REQUIRED,
-      'No session state found. Browser login is required for first authentication.',
-      { suggestions: ['Call teams_login to authenticate via browser'] }
+      'No session state found. Browser login is required for first authentication.'
     ));
   }
 
-  const extracted = extractMsalCacheInfo(state);
+  const origin = getTeamsOrigin(state);
+  if (!origin) {
+    return err(createError(ErrorCode.AUTH_INTERACTION_REQUIRED,
+      'A single Teams account and tenant are required for refresh.',
+      { suggestions: ['Check the signed-in Teams account before continuing'] }));
+  }
+  const { localStorage } = origin;
+  const extracted = extractMsalCacheInfo(localStorage);
   if ('missing' in extracted) {
     log.warn('token-refresh-http', `MSAL cache extraction failed: ${extracted.missing}`);
     return err(createError(
       ErrorCode.AUTH_REQUIRED,
-      `No MSAL refresh token found in session state (${extracted.missing}). Browser login is required.`,
-      { suggestions: ['Call teams_login to authenticate via browser'] }
+      `No MSAL refresh token found in session state (${extracted.missing}). Browser login is required.`
     ));
   }
 
   const { cacheInfo, refreshTokenEntry } = extracted;
-  // Non-null: extraction found the refresh token in this origin's localStorage.
-  const localStorage = getTeamsOrigin(state)!.localStorage;
 
   let tokensRefreshed = 0;
   let skypeSpaces: TokenResponse | null = null;
@@ -598,6 +606,10 @@ export async function refreshTokensViaHttp(resource: 'core' | OnDemandResource =
     }
   }
 
+  if (!getTeamsOrigin(state)) {
+    return err(createError(ErrorCode.AUTH_INTERACTION_REQUIRED,
+      'Refreshed credentials do not match the Teams account or tenant.'));
+  }
   writeSessionState(state);
 
   // Clear the in-memory token cache so it re-reads from the updated session

@@ -183,3 +183,29 @@ describe('downloadFile', () => {
     expect(mockHttp).not.toHaveBeenCalled();
   });
 });
+
+it.each([undefined, -1, 0.5])('refuses invalid Graph file size %s before transfer', async size => {
+  mockHttp.mockResolvedValue(item({ size }));
+  const out = join(dir, 'missing-size.txt');
+  expect(await downloadFile(FILE_URL, out)).toMatchObject({ ok: false, error: { code: ErrorCode.API_ERROR } });
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(existsSync(out)).toBe(false);
+});
+
+it('cancels the stream as soon as the download exceeds Graph size', async () => {
+  mockHttp.mockResolvedValue(item({ size: 1 }));
+  const cancel = vi.fn();
+  let emitted = 0;
+  fetchMock.mockResolvedValue(new Response(new ReadableStream({
+    pull(controller) {
+      if (++emitted > 100) controller.close();
+      else controller.enqueue(new Uint8Array(16384));
+    },
+    cancel,
+  })));
+  const out = join(dir, 'excess.bin');
+  const result = await downloadFile(FILE_URL, out);
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(result).toMatchObject({ ok: false, error: { code: ErrorCode.API_ERROR, retryable: false } });
+  expect(existsSync(out)).toBe(false);
+});

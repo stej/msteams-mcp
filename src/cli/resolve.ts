@@ -169,11 +169,19 @@ export function parseToolArgs(tool: Tool, argv: string[], label = tool.name): Pa
   const tokens: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
-    const name = token.startsWith('--') ? token.slice(2) : '';
+    if (token === '--') {
+      tokens.push(...argv.slice(i));
+      break;
+    }
+    const name = token === '-h' ? 'help' : token.startsWith('--') ? token.slice(2) : '';
     const next = argv[i + 1];
-    if (options[name]?.type === 'boolean' && (next === 'true' || next === 'false')) {
-      explicitBooleans[FLAG_ALIASES[name] ?? name] = next === 'true';
-      i++;
+    if (options[name]?.type === 'boolean') {
+      const explicit = next === 'true' || next === 'false';
+      const key = FLAG_ALIASES[name] ?? name;
+      explicitBooleans[key] = explicit ? next === 'true' : true;
+      // Keep the flag so strict parseArgs still rejects an ambiguous string value.
+      tokens.push('--' + key);
+      if (explicit) i++;
       continue;
     }
     tokens.push(token);
@@ -188,6 +196,8 @@ export function parseToolArgs(tool: Tool, argv: string[], label = tool.name): Pa
     throw new UsageError(`${reason}.\n${flagHint(props, label)}`);
   }
 
+  Object.assign(parsed.values, explicitBooleans);
+
   // `--help` only wants to read about the command, so skip validation.
   if (parsed.values.help) {
     return { args: {}, json: Boolean(parsed.values.json), help: true };
@@ -199,7 +209,6 @@ export function parseToolArgs(tool: Tool, argv: string[], label = tool.name): Pa
     const key = FLAG_ALIASES[flag] ?? flag;
     args[key] = typeof raw === 'boolean' ? raw : coerce(props[key], String(raw), flag);
   }
-  Object.assign(args, explicitBooleans);
 
   const missing = requiredProps(tool).filter(name => args[name] === undefined);
 

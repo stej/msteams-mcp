@@ -49,5 +49,6 @@ checking, ESLint and the build. Three rounds of independent review resolved four
 channel-link findings. Read-only live checks covered channel metadata, message-link
 roundtrips, saved messages and activities without sending or marking messages read.
 
-The upstream GitHub Actions workflow is retained unchanged. The local Windows
-verification above is the recorded validation for this snapshot.
+The local verification above describes the November snapshot. The current CI
+workflow targets Windows and the maintained branch, uses read-only repository
+permissions and checks the dependency lockfile with npm audit.
